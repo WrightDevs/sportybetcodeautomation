@@ -15,9 +15,9 @@ const {
   listSubscribers
 } = require('./subs');
 const {
-  initializeQuestPayCheckout,
-  verifyQuestPayCheckout
-} = require('./questpay');
+  createResivPayment,
+  verifyResivPayment
+} = require('./resiv');
 const { startWebhookServer } = require('./webhook');
 const { getUserStats, getGlobalStats, settlePendingSlips } = require('./tracker');
 const {
@@ -33,7 +33,7 @@ const {
 const API = `https://api.telegram.org/bot${CFG.TG_TOKEN}`;
 const busy = new Set();
 const awaitingProof = new Map(); // chatId => timestamp
-const awaitingQuestPayRef = new Map(); // chatId => timestamp
+const awaitingResivRef = new Map(); // chatId => timestamp
 
 async function call(method, body) {
   const r = await fetch(`${API}/${method}`, {
@@ -67,12 +67,10 @@ const sportsMenu = {
 
 function getPaywallMenu() {
   const buttons = [];
-  if (CFG.QUESTPAY_API_KEY) {
-    buttons.push([{ text: `Pay ₦${CFG.SUB_PRICE.toLocaleString()} Online (QuestPay)`, callback_data: 'pay_questpay_init' }]);
-  } else if (CFG.QUESTPAY_LINK) {
-    buttons.push([{ text: `Pay ₦${CFG.SUB_PRICE.toLocaleString()} via QuestPay`, url: CFG.QUESTPAY_LINK }]);
+  if (CFG.RESIV_SECRET_KEY) {
+    buttons.push([{ text: `Pay ₦${CFG.SUB_PRICE.toLocaleString()} Online (RESIV)`, callback_data: 'pay_resiv_init' }]);
   }
-  buttons.push([{ text: 'Verify QuestPay Reference', callback_data: 'verify_questpay' }]);
+  buttons.push([{ text: 'Verify Payment Reference', callback_data: 'verify_resiv' }]);
   buttons.push([{ text: `Bank Transfer (₦${CFG.SUB_PRICE.toLocaleString()})`, callback_data: 'pay_transfer' }]);
   buttons.push([{ text: 'Check Subscription Status', callback_data: 'sub_status' }]);
   return { inline_keyboard: buttons };
@@ -115,12 +113,12 @@ function sendBankDetails(chat) {
   return send(chat, text, { reply_markup });
 }
 
-async function handleQuestPayInit(chat) {
-  await send(chat, '⏳ Initializing secure QuestPay checkout…');
-  const res = await initializeQuestPayCheckout(chat);
+async function handleResivInit(chat) {
+  await send(chat, '⏳ Initializing secure RESIV checkout…');
+  const res = await createResivPayment(chat);
 
   if (!res.ok) {
-    return send(chat, `⚠️ <b>QuestPay Notice:</b> ${res.err}\n\nPlease use Bank Transfer instead:`, {
+    return send(chat, `⚠️ <b>Payment Notice:</b> ${res.err}\n\nPlease use Bank Transfer instead:`, {
       reply_markup: {
         inline_keyboard: [
           [{ text: '🏦 Pay via Bank Transfer', callback_data: 'pay_transfer' }],
@@ -130,26 +128,21 @@ async function handleQuestPayInit(chat) {
     });
   }
 
-  let text = `💳 <b>QuestPay VIP Checkout</b>\n\n`
-    + `• <b>Plan:</b> ${CFG.SUB_DAYS} Days VIP Access\n`
-    + `• <b>Amount:</b> <b>₦${CFG.SUB_PRICE.toLocaleString()}</b>\n`
-    + `• <b>Reference:</b> <code>${res.reference}</code>\n\n`;
+  const text = `💳 <b>RESIV VIP Checkout</b>
 
-  if (res.virtualAccount && res.virtualAccount.accountNumber) {
-    const va = res.virtualAccount;
-    text += `🏦 <b>Dedicated Transfer Account:</b>\n`
-      + `• <b>Bank:</b> <b>${va.bankName || 'OPay'}</b>\n`
-      + `• <b>Account Number:</b> <code>${va.accountNumber}</code>\n`
-      + `• <b>Account Name:</b> <b>${va.accountName || 'Quest Labs'}</b>\n\n`
-      + `Transfer ₦${CFG.SUB_PRICE.toLocaleString()} directly to this dedicated account. It is monitored automatically and credited by QuestPay.\n\n`
-      + `👉 You can also tap the web link below to open the checkout page:`;
-  } else {
-    text += `Tap the button below to open your secure QuestPay checkout page and complete payment:`;
-  }
+`
+    + `• <b>Plan:</b> ${CFG.SUB_DAYS} Days VIP Access
+`
+    + `• <b>Amount:</b> <b>₦${CFG.SUB_PRICE.toLocaleString()}</b>
+`
+    + `• <b>Reference:</b> <code>${res.reference}</code>
+
+`
+    + `Tap the button below to open your secure checkout page. You will get a bank account to transfer to. Your VIP is activated automatically once the transfer is confirmed.`;
 
   const reply_markup = {
     inline_keyboard: [
-      [{ text: '🌐 Open QuestPay Checkout', url: res.checkout_url }],
+      [{ text: '🌐 Open Checkout', url: res.checkout_url }],
       [{ text: '✅ I Have Paid (Verify)', callback_data: `verify_ref:${res.reference}` }],
       [{ text: '🏦 Bank Transfer Fallback', callback_data: 'pay_transfer' }],
       [{ text: '🔙 Back', callback_data: 'menu' }]
@@ -161,10 +154,14 @@ async function handleQuestPayInit(chat) {
 
 async function handleCheckRef(chat, messageId, reference) {
   await send(chat, `🔍 Checking status for reference <code>${reference}</code>…`);
-  const res = await verifyQuestPayCheckout(reference);
+  const res = await verifyResivPayment(reference);
 
   if (res.ok && res.status === 'paid') {
-    const credit = await creditPaymentOnce(chat, reference, res.days || CFG.SUB_DAYS, { method: 'questpay_v1_verify', amount: res.amount });
+    // A reference can only be applied by the person it was issued to.
+    if (res.chatId && String(res.chatId) !== String(chat)) {
+      return send(chat, '⚠️ This reference was issued to a different account.', { reply_markup: sportsMenu });
+    }
+    const credit = await creditPaymentOnce(chat, reference, res.days || CFG.SUB_DAYS, { method: 'resiv_verify', amount: res.amount });
     const sub = getSubscription(chat);
     if (credit.duplicate) {
       return send(chat, `✅ <b>This payment was already applied.</b>\n\nYour VIP Subscription is active until <b>${sub.expDate || 'the date shown in your account'}</b>.`, { reply_markup: sportsMenu });
@@ -176,7 +173,7 @@ async function handleCheckRef(chat, messageId, reference) {
       + `Select a sport to generate codes:`;
 
     if (CFG.ADMIN_ID) {
-      await send(CFG.ADMIN_ID, `✅ <b>QuestPay Verified:</b> User <code>${chat}</code> | Ref: <code>${reference}</code> | ₦${res.amount}`);
+      await send(CFG.ADMIN_ID, `✅ <b>RESIV Verified:</b> User <code>${chat}</code> | Ref: <code>${reference}</code> | ₦${res.amount}`);
     }
 
     return send(chat, text, { reply_markup: sportsMenu });
@@ -526,16 +523,16 @@ async function poll() {
   let offset = 0;
   console.log('bot polling with VIP subscription system active');
 
-  // Start built-in zero-dependency webhook server for QuestPay v1
+  // Start built-in zero-dependency webhook server (RESIV)
   startWebhookServer(async (chatId, reference, amount) => {
     const sub = getSubscription(chatId);
-    await send(chatId, `🎉 <b>Payment Confirmed via QuestPay!</b>\n\n`
+    await send(chatId, `🎉 <b>Payment Confirmed!</b>\n\n`
       + `Your VIP Subscription is now <b>ACTIVE</b> for ${CFG.SUB_DAYS} days!\n`
       + `Expires on: <b>${sub.expDate}</b>.\n\n`
       + `Select a sport to generate codes:`, { reply_markup: sportsMenu });
 
     if (CFG.ADMIN_ID) {
-      await send(CFG.ADMIN_ID, `🔔 <b>QuestPay Webhook Success!</b>\n\n`
+      await send(CFG.ADMIN_ID, `🔔 <b>RESIV Webhook Success!</b>\n\n`
         + `• <b>User ID:</b> <code>${chatId}</code>\n`
         + `• <b>Reference:</b> <code>${reference}</code>\n`
         + `• <b>Amount:</b> ₦${(amount || CFG.SUB_PRICE).toLocaleString()}`);
@@ -588,13 +585,13 @@ async function poll() {
             else await sendPaywall(chat);
           } else if (data === 'sub_status') {
             handleStatus(chat);
-          } else if (data === 'pay_questpay_init') {
-            await handleQuestPayInit(chat);
+          } else if (data === 'pay_resiv_init' || data === 'pay_questpay_init') {
+            await handleResivInit(chat);
           } else if (data === 'pay_transfer') {
             await sendBankDetails(chat);
-          } else if (data === 'verify_questpay') {
-            awaitingQuestPayRef.set(chat, Date.now());
-            await send(chat, '🔄 <b>Verify QuestPay Reference</b>\n\nPlease reply with your <b>QuestPay Transaction Reference</b> (e.g. <code>VIP-...</code> or transaction ID):');
+          } else if (data === 'verify_resiv' || data === 'verify_questpay') {
+            awaitingResivRef.set(chat, Date.now());
+            await send(chat, '🔄 <b>Verify Payment Reference</b>\n\nPlease reply with your <b>payment reference</b> (e.g. <code>VIP-...</code> or transaction ID):');
           } else if (data.startsWith('verify_ref:')) {
             const ref = data.slice('verify_ref:'.length);
             await handleCheckRef(chat, cb.message.message_id, ref);
@@ -643,9 +640,9 @@ async function poll() {
         const chat = msg.chat.id;
         const text = (msg.text || msg.caption || '').trim();
 
-        // Handle manual QuestPay reference verification
-        if (awaitingQuestPayRef.has(chat) && text && !text.startsWith('/')) {
-          awaitingQuestPayRef.delete(chat);
+        // Handle manual payment reference verification
+        if (awaitingResivRef.has(chat) && text && !text.startsWith('/')) {
+          awaitingResivRef.delete(chat);
           await handleCheckRef(chat, null, text);
           continue;
         }

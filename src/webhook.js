@@ -2,7 +2,7 @@
 const http = require('http');
 const crypto = require('crypto');
 const { CFG } = require('./config');
-const { parseQuestPayWebhook, initializeQuestPayCheckout, verifyQuestPayCheckout } = require('./questpay');
+const { createResivPayment, verifyResivPayment, verifyResivWebhook, verifyResivReturnSig } = require('./resiv');
 const { addSubscription, creditPaymentOnce, getSubscription, isSubscribed } = require('./subs');
 const { getSubscriber, findUser } = require('./db');
 const { getGlobalStats, getUserStats, loadSlips } = require('./tracker');
@@ -36,27 +36,6 @@ async function hasActiveSubscription(userId) {
 // In-memory cache & concurrency lock for web generation
 let isGenerating = false;
 const codeCache = new Map(); // sport -> { data, timestamp }
-
-/**
- * Verify QuestPay HMAC-SHA256 signature
- * Header: x-questpay-signature
- * Secret: CFG.QUESTPAY_API_KEY (or CFG.QUESTPAY_WEBHOOK_SECRET)
- */
-function verifySignature(rawBody, signatureHeader) {
-  const secret = CFG.QUESTPAY_WEBHOOK_SECRET || CFG.QUESTPAY_API_KEY;
-  if (!secret) return true; // If no key configured, skip check
-  if (!signatureHeader) return false;
-
-  try {
-    const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
-    const a = Buffer.from(expected, 'utf8');
-    const b = Buffer.from(String(signatureHeader).trim(), 'utf8');
-    if (a.length !== b.length) return false;
-    return crypto.timingSafeEqual(a, b);
-  } catch (_) {
-    return false;
-  }
-}
 
 /**
  * Verify Telegram Login Widget, Mini App initData, or OpenID Connect token
@@ -222,7 +201,7 @@ function startWebhookServer(onPaymentActivated) {
     // Health check
     if (req.method === 'GET' && (req.url === '/' || req.url === '/ping' || req.url === '/health')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ status: 'ok', service: 'questpay-webhook-v1', port }));
+      return res.end(JSON.stringify({ status: 'ok', service: 'resiv-webhook-v1', port }));
     }
 
     // Analytics API for Next.js Landing Page: GET /api/analytics/global
@@ -386,7 +365,7 @@ function startWebhookServer(onPaymentActivated) {
         const userDoc = await findUser(rawId);
         const effectiveChatId = userDoc?.telegramId || payload.telegramId || payload.chatId || payload.userId || rawId;
         const email = payload.email || userDoc?.email || `user_${effectiveChatId}@gmail.com`;
-        const checkout = await initializeQuestPayCheckout(effectiveChatId, email);
+        const checkout = await createResivPayment(effectiveChatId, email);
 
         if (!checkout.ok) {
           res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -402,7 +381,8 @@ function startWebhookServer(onPaymentActivated) {
           reference: checkout.reference,
           checkoutUrl: checkout.checkout_url,
           amount: checkout.amount,
-          virtualAccount: checkout.virtualAccount
+          virtualAccount: null, // RESIV exposes only a hosted checkout_url
+          expiresAt: checkout.expiresAt
         }));
       });
       return;
@@ -411,13 +391,15 @@ function startWebhookServer(onPaymentActivated) {
     // Web Payment Verification: GET /api/payment/verify/:reference
     if (req.method === 'GET' && req.url.startsWith('/api/payment/verify/')) {
       const ref = decodeURIComponent(req.url.slice('/api/payment/verify/'.length).split('?')[0]);
+      const q = new URLSearchParams(req.url.split('?')[1] || '');
       (async () => {
-        const result = await verifyQuestPayCheckout(ref);
+        const result = await verifyResivPayment(ref);
         if (!result.ok) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({
             success: false,
             status: result.status,
+            held: !!result.held,
             message: result.err || 'Payment not yet confirmed'
           }));
         }
@@ -426,7 +408,7 @@ function startWebhookServer(onPaymentActivated) {
         let alreadyCredited = false;
         if (chatId) {
           const credit = await creditPaymentOnce(chatId, ref, result.days || CFG.SUB_DAYS, {
-            method: 'questpay_web_verify',
+            method: 'resiv_web_verify',
             amount: result.amount,
             paidAt: result.paidAt || Date.now()
           });
@@ -445,7 +427,9 @@ function startWebhookServer(onPaymentActivated) {
           chatId,
           reference: ref,
           amount: result.amount,
-          alreadyCredited
+          alreadyCredited,
+          // Informational only: payment was confirmed server-side with RESIV, not from the redirect
+          returnSigValid: q.get('sig') ? verifyResivReturnSig(ref, q.get('status') || '', q.get('sig'), CFG.RESIV_RETURN_SECRET) : null
         }));
       })();
       return;
@@ -705,80 +689,61 @@ function startWebhookServer(onPaymentActivated) {
       return;
     }
 
-    // Webhook endpoint: /webhook/questpay, /webhook, or /api/webhook
+    // RESIV webhook: POST /webhook/resiv (also /webhook and /api/webhook)
     if (req.method === 'POST' && (req.url.startsWith('/webhook') || req.url.startsWith('/api/webhook'))) {
-      let rawBody = '';
+      const chunks = [];
+      let size = 0;
       req.on('data', chunk => {
-        rawBody += chunk.toString();
-        if (rawBody.length > 1e6) {
-          req.connection.destroy();
-        }
+        size += chunk.length;
+        if (size > 1e6) return req.destroy();
+        chunks.push(chunk);
       });
 
-      req.on('end', async () => {
-        const sig = req.headers['x-questpay-signature'];
-        console.log(`[QuestPay Webhook] Incoming POST to ${req.url}, signature: ${sig ? 'present' : 'none'}`);
-
-        if (sig && !verifySignature(rawBody, sig)) {
-          console.warn('  questpay webhook signature mismatch. Received sig:', sig);
-          if (process.env.STRICT_WEBHOOK === 'true') {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ error: 'Invalid signature' }));
-          }
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks); // RAW bytes: the signature is computed over exactly these
+        const sig = req.headers['x-resiv-signature'];
+        if (!CFG.RESIV_WEBHOOK_SECRET || !verifyResivWebhook(raw, sig, CFG.RESIV_WEBHOOK_SECRET)) {
+          console.warn('resiv webhook rejected: missing or invalid signature');
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'Invalid signature' }));
         }
 
-        const parsed = parseQuestPayWebhook(rawBody);
-
-        if (!parsed.ok) {
-          console.log('  questpay webhook unhandled:', parsed.err || 'event ignored');
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ status: 'ignored', reason: parsed.err }));
+        let evt = {};
+        try { evt = JSON.parse(raw.toString('utf8')); } catch (_) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'Invalid JSON' }));
         }
 
-        let { chatId, reference, amount, days } = parsed;
-
-        // A request is only trusted if its signature is valid. Otherwise (missing/invalid signature) the
-        // payment is confirmed server-to-server with QuestPay before anything is credited, so a forged
-        // "payment.received" body cannot grant a subscription.
-        const signedOk = !!sig && verifySignature(rawBody, sig);
-        if (!signedOk) {
-          let confirmed = null;
-          if (reference) {
-            for (let attempt = 0; attempt < 3 && !(confirmed && confirmed.ok); attempt++) {
-              if (attempt) await new Promise(r => setTimeout(r, 2000)); // QuestPay may lag the webhook slightly
-              confirmed = await verifyQuestPayCheckout(reference);
-            }
-          }
-          if (!confirmed || !confirmed.ok) {
-            console.warn(`  questpay webhook REJECTED (unsigned/invalid and not confirmed by QuestPay) ref=${reference || 'none'}`);
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ status: 'ignored', reason: 'payment could not be confirmed with QuestPay' }));
-          }
-          // Prefer QuestPay's own record over the request body
-          chatId = confirmed.chatId || chatId;
-          amount = confirmed.amount || amount;
-          days = confirmed.days || days;
-        }
-
-        console.log(`  questpay webhook: payment.received success for chat=${chatId} ref=${reference} amount=₦${amount} (${signedOk ? 'signed' : 'confirmed via QuestPay'})`);
-
-        let credited = false, duplicate = false;
-        if (chatId) {
-          const credit = await creditPaymentOnce(chatId, reference, days || CFG.SUB_DAYS, {
-            method: 'questpay_webhook',
-            amount: amount || CFG.SUB_PRICE,
-            paidAt: Date.now()
-          });
-          credited = credit.credited; duplicate = credit.duplicate;
-
-          // Notify once per payment; a failed Telegram message (e.g. web-only user) must not fail the webhook
-          if (credit.credited && typeof onPaymentActivated === 'function') {
-            try { await onPaymentActivated(chatId, reference, amount); } catch (e) { console.warn('  payment notification failed:', e.message); }
-          }
-        }
-
+        // Answer fast; do the slow work afterwards.
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ success: true, message: duplicate ? 'Already processed' : 'Webhook processed', chatId, reference, credited }));
+        res.end(JSON.stringify({ received: true }));
+
+        if (evt.type !== 'payment.success') {
+          console.log(`resiv webhook: ${evt.type || 'unknown'} event ${evt.id || ''} (no action)`);
+          return;
+        }
+        const reference = evt.data && evt.data.object && evt.data.object.reference;
+        (async () => {
+          try {
+            // Never trust the body: confirm status and amount_paid with RESIV before crediting.
+            const result = await verifyResivPayment(reference);
+            if (!result.ok || !result.chatId) {
+              console.warn(`resiv webhook: ref=${reference} not credited (${result.status || 'no-chat'}: ${result.err || 'no chatId'})`);
+              return;
+            }
+            const credit = await creditPaymentOnce(result.chatId, reference, result.days || CFG.SUB_DAYS, {
+              method: 'resiv_webhook',
+              amount: result.amount,
+              paidAt: result.paidAt
+            });
+            console.log(`resiv webhook: ref=${reference} credited=${credit.credited} duplicate=${credit.duplicate}`);
+            if (credit.credited && typeof onPaymentActivated === 'function') {
+              try { await onPaymentActivated(result.chatId, reference, result.amount); } catch (e) { console.warn('  payment notification failed:', e.message); }
+            }
+          } catch (e) {
+            console.error('resiv webhook processing error:', e.message);
+          }
+        })();
       });
       return;
     }
@@ -788,10 +753,10 @@ function startWebhookServer(onPaymentActivated) {
   });
 
   server.listen(port, () => {
-    console.log(`questpay webhook server listening on port ${port} (/webhook/questpay)`);
+    console.log(`webhook server listening on port ${port} (/webhook/resiv)`);
   });
 
   return server;
 }
 
-module.exports = { startWebhookServer, verifySignature, verifyTelegramAuth, exchangeTelegramCode };
+module.exports = { startWebhookServer, verifyTelegramAuth, exchangeTelegramCode };

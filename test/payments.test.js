@@ -10,7 +10,8 @@ process.env.MONGODB_URI = 'mongodb://127.0.0.1:1/test';
 process.env.PAID_REFS_FILE = path.join(os.tmpdir(), `paid_refs_${process.pid}.json`);
 const PORT = 3900 + Math.floor(Math.random() * 90);
 process.env.WEBHOOK_PORT = String(PORT);
-process.env.QUESTPAY_API_KEY = 'test-key';
+process.env.RESIV_SECRET_KEY = 'resiv_sk_test_unit';
+process.env.RESIV_WEBHOOK_SECRET = 'whsec_unit';
 
 const db = require('../src/db');
 const saved = []; // [{ id, expiresAt }]
@@ -19,18 +20,21 @@ const subs = require('../src/subs');
 const { startWebhookServer } = require('../src/webhook');
 
 const realFetch = global.fetch;
-let verifyAnswer = { success: false, data: { status: 'pending' } };
+let paymentAnswer = { success: false, error: { code: 'not_found', message: 'No such payment' } };
 global.fetch = async (url, opts) => {
-  if (String(url).includes('/v1/checkout/verify/')) {
-    return { ok: true, json: async () => verifyAnswer };
+  if (String(url).startsWith('https://api.resiv.cc/payments/')) {
+    return { ok: true, status: 200, json: async () => paymentAnswer };
   }
   return realFetch(url, opts);
 };
 
-const paidAnswer = (ref, chatId) => ({ success: true, data: { status: 'paid', reference: ref, amount: 1000,
-  metadata: { chatId: String(chatId), userId: String(chatId), days: 7 } } });
-const body = (ref, chatId) => JSON.stringify({ event: 'payment.received', data: { reference: ref, status: 'paid', amount: 1000, metadata: { chatId: String(chatId), days: 7 } } });
-const sign = raw => crypto.createHmac('sha256', 'test-key').update(raw).digest('hex');
+// amounts are KOBO: SUB_PRICE (naira, default 1000) * 100
+const paidAnswer = (ref, chatId, paid = 100000) => ({ success: true, data: { status: 'succeeded', reference: ref, amount: 100000, amount_paid: paid,
+  paid_at: new Date().toISOString(), metadata: { chatId: String(chatId), days: 7 } } });
+const body = (ref) => JSON.stringify({ id: 'evt_' + ref, type: 'payment.success', created: Math.floor(Date.now() / 1000), livemode: false, data: { object: { reference: ref, status: 'succeeded' } } });
+const sign = (raw, t = Math.floor(Date.now() / 1000), secret = 'whsec_unit') =>
+  `t=${t},v1=${crypto.createHmac('sha256', secret).update(`${t}.${raw}`).digest('hex')}`;
+const until = async (fn, ms = 3000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await new Promise(r => setTimeout(r, 25)); } return fn(); };
 
 test('creditPaymentOnce: the same reference credits only once', async () => {
   saved.length = 0;
@@ -93,35 +97,56 @@ test('webhook, generate gate and verify route', { timeout: 60000 }, async (t) =>
   await new Promise(r => setTimeout(r, 400));
   t.after(() => server.close());
 
-  await t.test('forged unsigned webhook is NOT credited when QuestPay does not confirm it', async () => {
-    saved.length = 0; verifyAnswer = { success: false, data: { status: 'pending' } };
-    const r = await post('/webhook/questpay', body('REF-FORGED', 'victim_1'));
-    assert.equal(r.json.status, 'ignored');
+  await t.test('unsigned, wrongly signed and stale webhooks are rejected with 400 and never credit', async () => {
+    saved.length = 0; paymentAnswer = paidAnswer('REF-FORGED', 'victim_1');
+    const raw = body('REF-FORGED');
+    assert.equal((await post('/webhook/resiv', raw)).status, 400);
+    assert.equal((await post('/webhook/resiv', raw, { 'x-resiv-signature': sign(raw, undefined, 'wrong') })).status, 400);
+    assert.equal((await post('/webhook/resiv', raw, { 'x-resiv-signature': sign(raw, Math.floor(Date.now() / 1000) - 3600) })).status, 400);
+    await new Promise(r => setTimeout(r, 200));
     assert.equal(saved.filter(s => s.id === 'victim_1').length, 0);
     assert.equal(notified, 0);
   });
 
-  await t.test('correctly signed webhook credits once; a retry does not credit again', async () => {
-    saved.length = 0;
-    const raw = body('REF-SIGNED', 'payer_1');
-    const first = await post('/webhook/questpay', raw, { 'x-questpay-signature': sign(raw) });
-    const retry = await post('/webhook/questpay', raw, { 'x-questpay-signature': sign(raw) });
-    assert.equal(first.json.credited, true);
-    assert.equal(retry.json.credited, false);
+  await t.test('signed payment.success credits once after confirming with RESIV; a retry does not credit again', async () => {
+    saved.length = 0; paymentAnswer = paidAnswer('REF-SIGNED', 'payer_1');
+    const raw = body('REF-SIGNED');
+    const first = await post('/webhook/resiv', raw, { 'x-resiv-signature': sign(raw) });
+    assert.equal(first.status, 200);
+    assert.ok(await until(() => saved.filter(s => s.id === 'payer_1').length === 1));
+    await post('/webhook/resiv', raw, { 'x-resiv-signature': sign(raw) });
+    await new Promise(r => setTimeout(r, 300));
     assert.equal(saved.filter(s => s.id === 'payer_1').length, 1);
     assert.equal(notified, 1);
   });
 
-  await t.test('unsigned webhook IS credited when QuestPay confirms it (and uses QuestPay\'s chat id)', async () => {
-    saved.length = 0; verifyAnswer = paidAnswer('REF-UNSIGNED-OK', 'real_payer');
-    const r = await post('/webhook/questpay', body('REF-UNSIGNED-OK', 'someone_else'));
-    assert.equal(r.json.credited, true);
-    assert.equal(saved.filter(s => s.id === 'real_payer').length, 1);
-    assert.equal(saved.filter(s => s.id === 'someone_else').length, 0);
+  await t.test('signed webhook is NOT credited when RESIV says pending, underpaid, or amount_paid differs', async () => {
+    saved.length = 0;
+    for (const [ref, ans] of [
+      ['REF-PEND', { success: true, data: { status: 'pending', amount_paid: null, metadata: { chatId: 'np_1' } } }],
+      ['REF-UNDER', { success: true, data: { status: 'underpaid', amount_paid: 50000, metadata: { chatId: 'np_1' } } }],
+      ['REF-WRONGAMT', paidAnswer('REF-WRONGAMT', 'np_1', 90000)]
+    ]) {
+      paymentAnswer = ans;
+      const raw = body(ref);
+      assert.equal((await post('/webhook/resiv', raw, { 'x-resiv-signature': sign(raw) })).status, 200);
+    }
+    await new Promise(r => setTimeout(r, 400));
+    assert.equal(saved.filter(s => s.id === 'np_1').length, 0);
+  });
+
+  await t.test('registered checkout: chat id and expected kobo come from our record, not the payload', async () => {
+    saved.length = 0;
+    await db.registerCheckout('REF-REG', 'owner_1', { expectedKobo: 100000, days: 7 });
+    paymentAnswer = paidAnswer('REF-REG', 'attacker_chat');
+    const raw = body('REF-REG');
+    await post('/webhook/resiv', raw, { 'x-resiv-signature': sign(raw) });
+    assert.ok(await until(() => saved.filter(s => s.id === 'owner_1').length === 1));
+    assert.equal(saved.filter(s => s.id === 'attacker_chat').length, 0);
   });
 
   await t.test('repeated /api/payment/verify calls credit once and flag alreadyCredited', async () => {
-    saved.length = 0; verifyAnswer = paidAnswer('REF-VERIFY', 'web_payer');
+    saved.length = 0; paymentAnswer = paidAnswer('REF-VERIFY', 'web_payer');
     const get = () => realFetch(`http://localhost:${PORT}/api/payment/verify/REF-VERIFY`).then(r => r.json());
     const a = await get(); const b = await get(); const c = await get();
     assert.equal(a.success, true); assert.equal(a.alreadyCredited, false);
@@ -129,15 +154,23 @@ test('webhook, generate gate and verify route', { timeout: 60000 }, async (t) =>
     assert.equal(saved.filter(s => s.id === 'web_payer').length, 1);
   });
 
+  await t.test('held statuses are reported as held and never credit via verify', async () => {
+    saved.length = 0; paymentAnswer = { success: true, data: { status: 'needs_review', amount_paid: 100000, metadata: { chatId: 'held_1' } } };
+    const r = await realFetch(`http://localhost:${PORT}/api/payment/verify/REF-HELD`).then(x => x.json());
+    assert.equal(r.success, false); assert.equal(r.held, true);
+    assert.equal(saved.filter(s => s.id === 'held_1').length, 0);
+  });
+
   await t.test('one payment reported by webhook + verify + retries grants exactly 7 days in total', async () => {
     saved.length = 0; db.subCache.delete('haley_like');
-    verifyAnswer = paidAnswer('REF-ONE-WEEK', 'haley_like');
-    const raw = body('REF-ONE-WEEK', 'haley_like');
+    paymentAnswer = paidAnswer('REF-ONE-WEEK', 'haley_like');
+    const raw = body('REF-ONE-WEEK');
     const t0 = Date.now();
-    await post('/webhook/questpay', raw, { 'x-questpay-signature': sign(raw) });
+    await post('/webhook/resiv', raw, { 'x-resiv-signature': sign(raw) });
     await realFetch(`http://localhost:${PORT}/api/payment/verify/REF-ONE-WEEK`).then(r => r.json());
-    await post('/webhook/questpay', raw, { 'x-questpay-signature': sign(raw) });
+    await post('/webhook/resiv', raw, { 'x-resiv-signature': sign(raw) });
     await realFetch(`http://localhost:${PORT}/api/payment/verify/REF-ONE-WEEK`).then(r => r.json());
+    await new Promise(r => setTimeout(r, 400));
     const mine = saved.filter(s => s.id === 'haley_like');
     assert.equal(mine.length, 1);
     const days = (mine[0].expiresAt - t0) / 86400000;

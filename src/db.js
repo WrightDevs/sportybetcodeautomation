@@ -607,15 +607,32 @@ async function userKeyOf(chatId) {
 }
 
 /** Remember that a checkout reference was issued to this person. */
-async function registerCheckout(reference, chatId) {
+async function registerCheckout(reference, chatId, extra = {}) {
   const ref = String(reference || '').trim();
   if (!ref) return;
   const userKey = await userKeyOf(chatId);
-  checkouts.set(ref, { userKey, at: Date.now(), voided: false });
+  const expectedKobo = Number.isInteger(extra.expectedKobo) ? extra.expectedKobo : null;
+  const days = Number(extra.days) || null;
+  checkouts.set(ref, { userKey, chatId: String(chatId || ''), expectedKobo, days, at: Date.now(), voided: false });
   saveCheckouts();
   if (isMongoReady && checkoutsCol) {
-    try { await checkoutsCol.insertOne({ ref, userKey, voided: false, createdAt: new Date() }); } catch (_) {}
+    try { await checkoutsCol.insertOne({ ref, userKey, chatId: String(chatId || ''), expectedKobo, days, voided: false, createdAt: new Date() }); } catch (_) {}
   }
+}
+
+/** Look up what was issued for a checkout reference ({ chatId, expectedKobo, days }), or null if unknown. */
+async function getCheckout(reference) {
+  const ref = String(reference || '').trim();
+  if (!ref) return null;
+  const c = checkouts.get(ref);
+  if (c && c.expectedKobo != null) return c;
+  if (isMongoReady && checkoutsCol) {
+    try {
+      const d = await checkoutsCol.findOne({ ref });
+      if (d) { checkouts.set(ref, { ...(c || {}), ...d }); return d; }
+    } catch (_) {}
+  }
+  return c || null;
 }
 
 async function isRefVoided(reference) {
@@ -650,6 +667,7 @@ async function voidOtherCheckouts(chatId, exceptRef) {
 
 module.exports = {
   registerCheckout,
+  getCheckout,
   isRefVoided,
   voidOtherCheckouts,
   claimPaymentRef,
