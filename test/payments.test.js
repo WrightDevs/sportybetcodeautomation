@@ -22,7 +22,7 @@ const { startWebhookServer } = require('../src/webhook');
 const realFetch = global.fetch;
 let paymentAnswer = { success: false, error: { code: 'not_found', message: 'No such payment' } };
 global.fetch = async (url, opts) => {
-  if (String(url).startsWith('https://api.resiv.cc/payments/')) {
+  if (String(url).startsWith('https://api.resiv.cc/api/v1/payments/')) {
     return { ok: true, status: 200, json: async () => paymentAnswer };
   }
   return realFetch(url, opts);

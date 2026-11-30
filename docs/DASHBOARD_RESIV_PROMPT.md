@@ -31,7 +31,7 @@ You are working on the Next.js dashboard. Its backend (a separate Node service, 
 3. "I have paid" button (if present): keep it, but it should call verify and follow the same state handling as the return page. Do not tight-loop.
 4. Remove everything QuestPay-specific: copy, logos, text such as "QuestPay", "virtual account", "dedicated transfer account", any `virtualAccount` types/props/components, any QUESTPAY_* env vars, and any hard-coded ₦10 prices. Update the TypeScript `CheckoutResponse` type: `virtualAccount?: null; expiresAt?: string`, and `verifyPayment` return type to include `held?: boolean`.
 5. Never put RESIV keys in the dashboard or the browser. The dashboard needs NO RESIV env vars. The only new config is the return page route, which must match the backend's RESIV_RETURN_URL (https, and its origin must be on the RESIV "Return URLs" list).
-6. Do not call RESIV (https://api.resiv.cc) from the dashboard at all. Only talk to the backend.
+6. Do not call RESIV (https://api.resiv.cc/api/v1) from the dashboard at all. Only talk to the backend.
 7. Amounts are naira in this API. Format with toLocaleString('en-NG'). Never use floats for money logic.
 
 ## Acceptance checklist

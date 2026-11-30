@@ -1,6 +1,6 @@
 # QuestPay → RESIV migration
 
-RESIV (`https://api.resiv.cc`) replaces QuestPay. Customers pay by bank transfer on a hosted checkout page; RESIV confirms it, sends a signed webhook, and pays the merchant out automatically.
+RESIV (`https://api.resiv.cc/api/v1`) replaces QuestPay. Customers pay by bank transfer on a hosted checkout page; RESIV confirms it, sends a signed webhook, and pays the merchant out automatically.
 
 ## What changed in this backend
 
@@ -27,7 +27,7 @@ Set on the server only (see `.env.example`). Never commit real values and never 
 | `RESIV_WEBHOOK_SECRET` | Signing secret of the webhook endpoint |
 | `RESIV_RETURN_SECRET` | Return secret (only to check the redirect `sig`, informational) |
 | `RESIV_RETURN_URL` | https page customers return to (the dashboard return page) |
-| `RESIV_API_URL` | Defaults to `https://api.resiv.cc` |
+| `RESIV_API_URL` | Defaults to `https://api.resiv.cc/api/v1` (no trailing slash). Every endpoint lives under this prefix |
 | `SUB_PRICE` / `SUB_DAYS` | Price in naira and days per payment |
 
 Removed: `QUESTPAY_API_KEY`, `QUESTPAY_API_URL`, `QUESTPAY_LINK`, `QUESTPAY_WEBHOOK_SECRET`, `STRICT_WEBHOOK`.

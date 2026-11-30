@@ -7,7 +7,7 @@ const { registerCheckout, getCheckout } = require('./db');
 const HELD_STATUSES = new Set(['underpaid', 'overpaid', 'late', 'needs_review']);
 
 function baseUrl() {
-  return String(CFG.RESIV_API_URL || 'https://api.resiv.cc').replace(/\/+$/, '');
+  return String(CFG.RESIV_API_URL || 'https://api.resiv.cc/api/v1').replace(/\/+$/, '');
 }
 
 /** Naira (may be fractional config input) -> integer kobo. The only place naira becomes kobo. */
