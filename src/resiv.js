@@ -75,6 +75,8 @@ async function createResivPayment(chatId, email = null) {
         data: j.data
       };
     }
+    // Log where we called (never the key) so a wrong RESIV_API_URL is easy to spot in server logs.
+    console.error(`resiv: POST ${baseUrl()}/payments failed with HTTP ${r.status}`);
     return { ok: false, err: errMessage(j, 'Failed to create RESIV payment'), raw: j };
   } catch (e) {
     return { ok: false, err: e.message };
