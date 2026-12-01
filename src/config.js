@@ -49,12 +49,19 @@ const CFG = {
   SUB_PRICE: N('SUB_PRICE', 1000),
   SUB_DAYS: N('SUB_DAYS', 7),
   WEBHOOK_PORT: N('PORT', N('WEBHOOK_PORT', 3000)),
-  // RESIV payments (bank transfer). Secrets come ONLY from the environment; never hard-code them.
-  RESIV_SECRET_KEY: E('RESIV_SECRET_KEY', ''),
-  RESIV_WEBHOOK_SECRET: E('RESIV_WEBHOOK_SECRET', ''),
-  RESIV_RETURN_SECRET: E('RESIV_RETURN_SECRET', ''),
-  RESIV_RETURN_URL: E('RESIV_RETURN_URL', ''),
-  RESIV_API_URL: E('RESIV_API_URL', 'https://api.resiv.cc/api/v1'),
+  // Xixapay payments: a dynamic OPay virtual account per checkout. Secrets come ONLY from the environment.
+  XIXAPAY_API_URL: E('XIXAPAY_API_URL', 'https://api.xixapay.com'),
+  XIXAPAY_API_KEY: E('XIXAPAY_API_KEY', ''),
+  XIXAPAY_SECRET_KEY: E('XIXAPAY_SECRET_KEY', ''),
+  XIXAPAY_WEBHOOK_SECRET: E('XIXAPAY_WEBHOOK_SECRET', ''), // defaults to XIXAPAY_SECRET_KEY when empty
+  XIXAPAY_BUSINESS_ID: E('XIXAPAY_BUSINESS_ID', ''),
+  XIXAPAY_BANK_CODE: E('XIXAPAY_BANK_CODE', '100004'), // OPay (dynamic account)
+  XIXAPAY_PHONE: E('XIXAPAY_PHONE', '08137411338'), // fixed customer phone so users never enter one
+  XIXAPAY_ACCOUNT_NAME: E('XIXAPAY_ACCOUNT_NAME', 'Subwallet Telecom Limited'),
+  XIXAPAY_ACCOUNT_TTL_MIN: N('XIXAPAY_ACCOUNT_TTL_MIN', 60),
+  // The dashboard owns + decrypts the Xixapay credentials; this backend pulls them over a signed request.
+  DASHBOARD_API_URL: E('DASHBOARD_API_URL', ''),
+  SERVICE_SHARED_SECRET: E('SERVICE_SHARED_SECRET', ''),
   BANK_NAME: E('BANK_NAME', 'OPay'),
   ACCOUNT_NUMBER: E('ACCOUNT_NUMBER', ''),
   ACCOUNT_NAME: E('ACCOUNT_NAME', ''),

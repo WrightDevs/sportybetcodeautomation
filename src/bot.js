@@ -15,9 +15,9 @@ const {
   listSubscribers
 } = require('./subs');
 const {
-  createResivPayment,
-  verifyResivPayment
-} = require('./resiv');
+  createXixapayAccount
+} = require('./xixapay');
+const { getCheckout, isPaymentRefClaimed } = require('./db');
 const { startWebhookServer } = require('./webhook');
 const { getUserStats, getGlobalStats, settlePendingSlips } = require('./tracker');
 const {
@@ -33,7 +33,7 @@ const {
 const API = `https://api.telegram.org/bot${CFG.TG_TOKEN}`;
 const busy = new Set();
 const awaitingProof = new Map(); // chatId => timestamp
-const awaitingResivRef = new Map(); // chatId => timestamp
+const awaitingPayRef = new Map(); // chatId => timestamp
 
 async function call(method, body) {
   const r = await fetch(`${API}/${method}`, {
@@ -67,10 +67,9 @@ const sportsMenu = {
 
 function getPaywallMenu() {
   const buttons = [];
-  if (CFG.RESIV_SECRET_KEY) {
-    buttons.push([{ text: `Pay ₦${CFG.SUB_PRICE.toLocaleString()} Online (RESIV)`, callback_data: 'pay_resiv_init' }]);
-  }
-  buttons.push([{ text: 'Verify Payment Reference', callback_data: 'verify_resiv' }]);
+  // Xixapay settings live in the database, so the button is always offered; an unconfigured gateway falls back to bank transfer.
+  buttons.push([{ text: `Pay ₦${CFG.SUB_PRICE.toLocaleString()} (Instant Transfer)`, callback_data: 'pay_xixapay_init' }]);
+  buttons.push([{ text: 'Verify Payment Reference', callback_data: 'verify_pay' }]);
   buttons.push([{ text: `Bank Transfer (₦${CFG.SUB_PRICE.toLocaleString()})`, callback_data: 'pay_transfer' }]);
   buttons.push([{ text: 'Check Subscription Status', callback_data: 'sub_status' }]);
   return { inline_keyboard: buttons };
@@ -113,9 +112,9 @@ function sendBankDetails(chat) {
   return send(chat, text, { reply_markup });
 }
 
-async function handleResivInit(chat) {
-  await send(chat, '⏳ Initializing secure RESIV checkout…');
-  const res = await createResivPayment(chat);
+async function handleXixapayInit(chat) {
+  await send(chat, '⏳ Generating your payment account…');
+  const res = await createXixapayAccount(chat);
 
   if (!res.ok) {
     return send(chat, `⚠️ <b>Payment Notice:</b> ${res.err}\n\nPlease use Bank Transfer instead:`, {
@@ -128,22 +127,22 @@ async function handleResivInit(chat) {
     });
   }
 
-  const text = `💳 <b>RESIV VIP Checkout</b>
-
-`
-    + `• <b>Plan:</b> ${CFG.SUB_DAYS} Days VIP Access
-`
-    + `• <b>Amount:</b> <b>₦${CFG.SUB_PRICE.toLocaleString()}</b>
-`
-    + `• <b>Reference:</b> <code>${res.reference}</code>
-
-`
-    + `Tap the button below to open your secure checkout page. You will get a bank account to transfer to. Your VIP is activated automatically once the transfer is confirmed.`;
+  const va = res.virtualAccount;
+  const mins = Math.max(1, Math.round((Date.parse(va.expiresAt) - Date.now()) / 60000));
+  const text = `💳 <b>VIP Payment</b>\n\n`
+    + `• <b>Plan:</b> ${CFG.SUB_DAYS} Days VIP Access\n`
+    + `• <b>Amount:</b> <b>₦${CFG.SUB_PRICE.toLocaleString()}</b> (pay exactly this)\n\n`
+    + `🏦 <b>Transfer to:</b>\n`
+    + `• <b>Bank:</b> ${va.bankName}\n`
+    + `• <b>Account Number:</b> <code>${va.accountNumber}</code>\n`
+    + `• <b>Account Name:</b> ${va.accountName}\n\n`
+    + `This account is only for this payment and expires in about ${mins} minutes. `
+    + `Your VIP activates automatically once the transfer is confirmed. A different amount is held for manual review.\n\n`
+    + `Reference: <code>${res.reference}</code>`;
 
   const reply_markup = {
     inline_keyboard: [
-      [{ text: '🌐 Open Checkout', url: res.checkout_url }],
-      [{ text: '✅ I Have Paid (Verify)', callback_data: `verify_ref:${res.reference}` }],
+      [{ text: '✅ I Have Paid (Check)', callback_data: `verify_ref:${res.reference}` }],
       [{ text: '🏦 Bank Transfer Fallback', callback_data: 'pay_transfer' }],
       [{ text: '🔙 Back', callback_data: 'menu' }]
     ]
@@ -152,39 +151,28 @@ async function handleResivInit(chat) {
   return send(chat, text, { reply_markup });
 }
 
+// Xixapay has no query API: the signed webhook credits the payment. This only reports what it recorded.
 async function handleCheckRef(chat, messageId, reference) {
   await send(chat, `🔍 Checking status for reference <code>${reference}</code>…`);
-  const res = await verifyResivPayment(reference);
+  const co = await getCheckout(reference);
 
-  if (res.ok && res.status === 'paid') {
-    // A reference can only be applied by the person it was issued to.
-    if (res.chatId && String(res.chatId) !== String(chat)) {
-      return send(chat, '⚠️ This reference was issued to a different account.', { reply_markup: sportsMenu });
-    }
-    const credit = await creditPaymentOnce(chat, reference, res.days || CFG.SUB_DAYS, { method: 'resiv_verify', amount: res.amount });
-    const sub = getSubscription(chat);
-    if (credit.duplicate) {
-      return send(chat, `✅ <b>This payment was already applied.</b>\n\nYour VIP Subscription is active until <b>${sub.expDate || 'the date shown in your account'}</b>.`, { reply_markup: sportsMenu });
-    }
-
-    const text = `🎉 <b>Payment Verified!</b>\n\n`
-      + `Your VIP Subscription is now <b>ACTIVE</b> for ${CFG.SUB_DAYS} days!\n`
-      + `Expires on: <b>${sub.expDate}</b>.\n\n`
-      + `Select a sport to generate codes:`;
-
-    if (CFG.ADMIN_ID) {
-      await send(CFG.ADMIN_ID, `✅ <b>RESIV Verified:</b> User <code>${chat}</code> | Ref: <code>${reference}</code> | ₦${res.amount}`);
-    }
-
-    return send(chat, text, { reply_markup: sportsMenu });
+  if (co && co.chatId && String(co.chatId) !== String(chat)) {
+    return send(chat, '⚠️ This reference was issued to a different account.', { reply_markup: sportsMenu });
   }
 
-  return send(chat, `⚠️ <b>Payment Status:</b> ${res.status || 'Unpaid'}\n\n`
-    + `${res.err || 'Payment has not been confirmed yet.'}\n\n`
-    + `If you already transferred, please allow a moment for bank processing and tap Check Again.`, {
+  if (co && await isPaymentRefClaimed(reference)) {
+    const sub = getSubscription(chat);
+    return send(chat, `✅ <b>Payment received.</b>\n\nYour VIP Subscription is active until <b>${sub.expDate || 'the date shown in your account'}</b>.\n\nSelect a sport to generate codes:`, { reply_markup: sportsMenu });
+  }
+
+  const expired = co && co.expiresAt && Date.now() > Number(co.expiresAt);
+  const msg = !co ? 'Unknown reference. Start a new payment.'
+    : expired ? 'This payment account has expired. Start a new payment (do not transfer to the old account).'
+    : 'No payment received yet. If you already transferred, allow a minute for the bank and tap Check Again.';
+  return send(chat, `⚠️ <b>Payment Status:</b> ${!co ? 'Unknown' : expired ? 'Expired' : 'Pending'}\n\n${msg}`, {
     reply_markup: {
       inline_keyboard: [
-        [{ text: '🔄 Check Again', callback_data: `verify_ref:${reference}` }],
+        ...(co && !expired ? [[{ text: '🔄 Check Again', callback_data: `verify_ref:${reference}` }]] : []),
         [{ text: '🔙 Back', callback_data: 'menu' }]
       ]
     }
@@ -523,7 +511,7 @@ async function poll() {
   let offset = 0;
   console.log('bot polling with VIP subscription system active');
 
-  // Start built-in zero-dependency webhook server (RESIV)
+  // Start built-in zero-dependency webhook server (Xixapay)
   startWebhookServer(async (chatId, reference, amount) => {
     const sub = getSubscription(chatId);
     await send(chatId, `🎉 <b>Payment Confirmed!</b>\n\n`
@@ -532,10 +520,20 @@ async function poll() {
       + `Select a sport to generate codes:`, { reply_markup: sportsMenu });
 
     if (CFG.ADMIN_ID) {
-      await send(CFG.ADMIN_ID, `🔔 <b>RESIV Webhook Success!</b>\n\n`
+      await send(CFG.ADMIN_ID, `🔔 <b>Payment Webhook Success!</b>\n\n`
         + `• <b>User ID:</b> <code>${chatId}</code>\n`
         + `• <b>Reference:</b> <code>${reference}</code>\n`
         + `• <b>Amount:</b> ₦${(amount || CFG.SUB_PRICE).toLocaleString()}`);
+    }
+  }, async (held) => {
+    // A valid payment notification that could not be matched or did not equal the price: needs a human.
+    if (CFG.ADMIN_ID) {
+      await send(CFG.ADMIN_ID, `⚠️ <b>Payment held for review</b>\n\n`
+        + `• <b>Reason:</b> ${held.why}\n`
+        + `• <b>Transaction:</b> <code>${held.transactionId || '-'}</code>\n`
+        + `• <b>Account:</b> <code>${held.accountNumber || '-'}</code>\n`
+        + `• <b>Amount:</b> ₦${Number.isFinite(held.amount) ? held.amount.toLocaleString() : '?'}\n`
+        + `• <b>Sender:</b> ${held.senderName || '-'}`);
     }
   });
 
@@ -585,12 +583,12 @@ async function poll() {
             else await sendPaywall(chat);
           } else if (data === 'sub_status') {
             handleStatus(chat);
-          } else if (data === 'pay_resiv_init' || data === 'pay_questpay_init') {
-            await handleResivInit(chat);
+          } else if (data === 'pay_xixapay_init' || data === 'pay_resiv_init' || data === 'pay_questpay_init') {
+            await handleXixapayInit(chat);
           } else if (data === 'pay_transfer') {
             await sendBankDetails(chat);
-          } else if (data === 'verify_resiv' || data === 'verify_questpay') {
-            awaitingResivRef.set(chat, Date.now());
+          } else if (data === 'verify_pay' || data === 'verify_resiv' || data === 'verify_questpay') {
+            awaitingPayRef.set(chat, Date.now());
             await send(chat, '🔄 <b>Verify Payment Reference</b>\n\nPlease reply with your <b>payment reference</b> (e.g. <code>VIP-...</code> or transaction ID):');
           } else if (data.startsWith('verify_ref:')) {
             const ref = data.slice('verify_ref:'.length);
@@ -641,8 +639,8 @@ async function poll() {
         const text = (msg.text || msg.caption || '').trim();
 
         // Handle manual payment reference verification
-        if (awaitingResivRef.has(chat) && text && !text.startsWith('/')) {
-          awaitingResivRef.delete(chat);
+        if (awaitingPayRef.has(chat) && text && !text.startsWith('/')) {
+          awaitingPayRef.delete(chat);
           await handleCheckRef(chat, null, text);
           continue;
         }

@@ -1,6 +1,6 @@
 # SportyBet Automation & VIP Platform API Documentation
 
-Official API documentation for the SportyBet Automation engine, Telegram bot, RESIV payment system, and Next.js web dashboard integration.
+Official API documentation for the SportyBet Automation engine, Telegram bot, Xixapay payment system, and Next.js web dashboard integration.
 
 - **Production Base URL:** `https://sportybetcodeautomation.onrender.com`
 - **CORS:** Enabled globally (`Access-Control-Allow-Origin: *`)
@@ -27,10 +27,10 @@ Official API documentation for the SportyBet Automation engine, Telegram bot, RE
    - `GET /api/analytics/global`
    - `GET /api/analytics/user/:userId`
    - `GET /api/slips/latest`
-5. [Payment & RESIV Checkout](#5-payment--resiv-checkout)
+5. [Payment & Xixapay Checkout](#5-payment--xixapay-checkout)
    - `POST /api/payment/initialize` *(Web Dashboard Checkout)*
    - `GET /api/payment/verify/:reference` *(Web Verification)*
-   - `POST /webhook/resiv` *(RESIV webhook)*
+   - `POST /webhook/xixapay` *(Xixapay webhook, forwarded)*
    - `GET /ping`
 6. [Next.js / TypeScript Integration Client](#6-nextjs--typescript-integration-client)
 
@@ -41,7 +41,7 @@ Official API documentation for the SportyBet Automation engine, Telegram bot, RE
 ### 1. Essential Overview
 - **Production Base URL:** `https://sportybetcodeautomation.onrender.com`
 - **Database:** MongoDB Atlas Cloud (Database: `app`, Collections: `users`, `subscribers`, `slips`).
-- **VIP Subscription Price:** **₦1,000 for 7 Days** (configurable via `SUB_PRICE`, in naira; sent to RESIV as integer kobo).
+- **VIP Subscription Price:** **₦1,000 for 7 Days** (configurable via `SUB_PRICE`, in naira; Xixapay amounts are naira too).
 - **CORS:** Enabled globally (`Access-Control-Allow-Origin: *`). You can call endpoints directly from client-side or server-side Next.js / React.
 
 ### 2. Multi-Key Identity & 2-Way Synchronization
@@ -70,7 +70,7 @@ console.log(subscription.daysLeft); // integer (e.g. 7)
 console.log(subscription.expDate);  // formatted date string
 ```
 
-#### Step 2: Initialize VIP Payment
+#### Step 2: Initialize VIP Payment (dedicated OPay account)
 When the user clicks "Upgrade to VIP" on the website:
 ```ts
 const res = await fetch('https://sportybetcodeautomation.onrender.com/api/payment/initialize', {
@@ -83,13 +83,13 @@ const res = await fetch('https://sportybetcodeautomation.onrender.com/api/paymen
   })
 });
 
-const { checkoutUrl, reference } = await res.json();
-// Redirect the user to `checkoutUrl` (hosted RESIV page showing the bank account to pay).
-// `virtualAccount` is always null with RESIV: bank details only exist on the hosted checkout page.
+const { reference, amount, virtualAccount, expiresAt } = await res.json();
+// Show virtualAccount { bankName, accountNumber, accountName } and the exact `amount` to the user.
+// There is no redirect and no hosted page (`checkoutUrl` is always null). The user never enters a phone number.
 ```
 
 #### Step 3: Verify Payment Status
-When the user returns from RESIV checkout (to `RESIV_RETURN_URL` with `?reference&status&sig`). The redirect is NOT proof of payment: always confirm through this endpoint:
+While the user transfers (poll every 3-5 s until `expiresAt`), or when they tap "I have paid":
 ```ts
 const res = await fetch(`https://sportybetcodeautomation.onrender.com/api/payment/verify/${reference}`);
 const result = await res.json();
@@ -262,7 +262,7 @@ When using standard OAuth2 / OpenID Connect authorization code redirect flow:
 The system unifies identity using the **Telegram User ID** (`chatId`, e.g. `6916043986`). Because MongoDB persists subscribers under this unique ID, payments made on either platform instantly unlock both:
 
 #### Scenario A: User pays inside the Telegram Bot ➔ Opens Website
-1. User pays on Telegram via the bot (`/pay` or the RESIV checkout link).
+1. User pays on Telegram via the bot (`/pay`, instant transfer to a dedicated OPay account).
 2. The payment webhook saves their subscription under their Telegram ID: `6916043986`.
 3. User opens the website dashboard and clicks **"Log In with Telegram"**.
 4. The dashboard calls `POST /api/auth/telegram`.
@@ -274,7 +274,7 @@ The system unifies identity using the **Telegram User ID** (`chatId`, e.g. `6916
 2. User clicks **"Upgrade to VIP"** on the website.
 3. The website calls `POST /api/payment/initialize` with `{ "telegramId": "6916043986" }`.
 4. User pays via dynamic Virtual Account (Bank Transfer) or Card.
-5. RESIV webhook fires or web verification runs:
+5. The Xixapay webhook fires (the only thing that credits a payment):
    - Backend marks `6916043986` as VIP active in MongoDB.
    - The Telegram bot sends a direct message to the user on Telegram:
      *`🎉 Payment received! Your VIP subscription has been activated for 7 days!`*
@@ -293,9 +293,9 @@ A user who signed up with email only can pay, subscribe and use every web featur
 What the **dashboard server** must do:
 1. **Always use one stable id.** Send the account's Mongo `_id` (string) as `userId` on every call (`/api/payment/initialize`, `/api/quest-special/*`, `/api/subscription/:userId`, `/api/generate`). Also send `email` (lowercase) on `/api/payment/initialize`. Do **not** send only the email on its own, and do not switch between `_id` and email from one call to the next.
 2. **Store ids in the format the backend searches for.** In the `users` collection keep `email` lowercase, `telegramId` as a **string** (not a number) and `username` lowercase. The backend resolves a user with an exact match on `telegramId`, `email`, `username` or `_id`.
-3. **Initialize payment:** `POST /api/payment/initialize` with `{ "userId": "<_id>", "email": "user@example.com" }` (add `"telegramId"` only if the user has linked Telegram). Redirect to the returned `checkoutUrl`. Keep the returned `reference`.
+3. **Initialize payment:** `POST /api/payment/initialize` with `{ "userId": "<_id>", "email": "user@example.com" }` (add `"telegramId"` only if the user has linked Telegram). Show the returned `virtualAccount` (bank, number with a copy button, name) and the exact `amount`, with a countdown to `expiresAt`. Keep the returned `reference`.
 4. **Confirm payment (recommended pattern):**
-   - Poll `GET /api/subscription/:userId` every 3-5 seconds (for up to about 10 minutes) until `subscription.active` is `true`. This call only reads, so it is safe to repeat. The RESIV webhook (`/webhook/resiv`) activates the subscription server-side; no dashboard action is needed for that.
+   - Poll `GET /api/subscription/:userId` every 3-5 seconds (for up to about 10 minutes) until `subscription.active` is `true`. This call only reads, so it is safe to repeat. The Xixapay webhook (`/webhook/xixapay`) activates the subscription server-side; no dashboard action is needed for that.
    - Call `GET /api/payment/verify/:reference` when the user taps "I have paid" (once is enough; avoid tight polling). Each payment reference now credits **only once**: repeated calls, webhook retries and the bot's verify button return `alreadyCredited: true` and add no extra days.
 5. **Show the result from `/api/subscription/:userId`**, which returns `active`, `daysLeft`, `expDate`. Web-only users get no Telegram message, so the dashboard must display the confirmation itself.
 
@@ -963,12 +963,12 @@ Returns the latest slips for live tickers, proof tickers, or recent activity str
 
 ---
 
-## 5. Payment & RESIV Checkout
+## 5. Payment & Xixapay Checkout
 
-> Amounts: the config (`SUB_PRICE`) and this API's `amount` field are in **naira** (e.g. `1000` = ₦1,000). Internally the backend converts to integer **kobo** (`100000`) when talking to RESIV, and checks `amount_paid` in kobo before crediting.
+> Amounts are in **naira** everywhere (e.g. `1000` = ₦1,000), including Xixapay's own API and webhook. The customer phone number is fixed server-side (`XIXAPAY_PHONE`), so users never provide one.
 
 ### Initialize Web Checkout
-Used when a user clicks "Upgrade to VIP" on the web dashboard. Automatically links the checkout to their Telegram ID so both platforms get credited.
+Creates a one-time (dynamic) OPay virtual account for this payment and links it to the user's Telegram ID so both platforms get credited.
 
 - **Endpoint:** `/api/payment/initialize`
 - **Method:** `POST`
@@ -977,8 +977,9 @@ Used when a user clicks "Upgrade to VIP" on the web dashboard. Automatically lin
 #### Request Body
 ```json
 {
-  "telegramId": "6916043986",
-  "email": "user@example.com"
+  "userId": "665f1c2e9b1f4a0012ab34cd",
+  "email": "user@example.com",
+  "telegramId": "6916043986"
 }
 ```
 
@@ -987,23 +988,29 @@ Used when a user clicks "Upgrade to VIP" on the web dashboard. Automatically lin
 {
   "success": true,
   "reference": "VIP-6916043986-1741234567890",
-  "checkoutUrl": "https://pay.resiv.cc/pay/...",
+  "checkoutUrl": null,
   "amount": 1000,
-  "virtualAccount": null,
+  "virtualAccount": {
+    "bankName": "OPAY",
+    "accountNumber": "8012345678",
+    "accountName": "Subwallet Telecom Limited",
+    "expiresAt": "2026-11-04T18:30:00.000Z"
+  },
   "expiresAt": "2026-11-04T18:30:00.000Z"
 }
 ```
+There is no hosted checkout page and no redirect: the dashboard shows the account details itself. `expiresAt` is how long we tell the user the account is valid (`XIXAPAY_ACCOUNT_TTL_MIN`, default 60 minutes). The user must transfer **exactly** `amount`. A different amount is held for manual review and is not credited automatically.
 
 ---
 
 ### Verify Web Payment Status
-Called by the web frontend after the user completes payment (or clicks "I have transferred"):
+Read-only status of a reference. Xixapay has no "query payment" API, so this endpoint never credits anything and never calls Xixapay: it reports what the signed webhook has recorded. Safe to poll every 3-5 seconds.
 
 - **Endpoint:** `/api/payment/verify/:reference`
 - **Method:** `GET`
 - **Example:** `/api/payment/verify/VIP-6916043986-1741234567890`
 
-#### Success Response (`200 OK`)
+#### Paid (`200 OK`)
 ```json
 {
   "success": true,
@@ -1011,28 +1018,34 @@ Called by the web frontend after the user completes payment (or clicks "I have t
   "chatId": "6916043986",
   "reference": "VIP-6916043986-1741234567890",
   "amount": 1000,
-  "alreadyCredited": false
+  "alreadyCredited": true
 }
 ```
-`alreadyCredited` is `true` when this payment reference was credited earlier (by the webhook, a previous verify call or the bot). The subscription is never extended twice for one reference, so the call is safe to repeat. The user is only notified on Telegram by the call that actually credited the payment.
+`alreadyCredited` is always `true` here because the webhook already credited the subscription (7 days, once per payment). The user is notified on Telegram by the webhook.
 
-**Several open checkouts:** if a user starts more than one checkout (for example one in Telegram and one on the dashboard) and pays once, only the first checkout reported as paid is credited. Their other open checkouts are voided and also return `alreadyCredited: true`. Always show and verify the most recent `reference`, and create a new checkout for each new payment.
+#### Not paid (`200 OK`, `success: false`)
+- `{ "status": "pending", "expiresAt": "...", "message": "Waiting for your transfer" }`: keep polling.
+- `{ "status": "expired" }`: the account has expired. Create a new payment and tell the user **not** to transfer to the old account.
+- `{ "status": "unknown" }`: no such reference.
 
-Not paid yet: `{ "success": false, "status": "pending", "message": "..." }`. Keep checking `GET /api/subscription/:userId`.
+Keep checking `GET /api/subscription/:userId` as well; it is the source of truth for VIP status.
 
-Other `status` values on `success: false`: `expired`, `cancelled`, `failed` (offer a new payment), `amount_mismatch`, and `underpaid`/`overpaid`/`late`/`needs_review` with `"held": true` (money arrived but RESIV is reviewing it: do NOT fulfil and tell the user not to pay again). Optional query `?status=<s>&sig=<sig>` from the return redirect adds an informational `returnSigValid` flag; it never affects crediting.
-
-Other `status` values on `success: false`: `expired`, `cancelled`, `failed` (offer a new payment), `amount_mismatch`, and `underpaid`/`overpaid`/`late`/`needs_review` with `"held": true` (money arrived but RESIV is reviewing it: do NOT fulfil and tell the user not to pay again). Optional query `?status=<s>&sig=<sig>` from the return redirect adds an informational `returnSigValid` flag; it never affects crediting.
+**Several open checkouts:** if a user starts more than one checkout (for example one in Telegram and one on the dashboard) and pays once, only the checkout whose account received the money is credited; their other open checkouts are voided. Always show the most recent `reference`, and create a new payment for each new purchase.
 
 ---
 
-### RESIV Payment Webhook
-Configured in the RESIV dashboard under **Developers → Webhooks** (https only):
-- **URL:** `https://sportybetcodeautomation.onrender.com/webhook/resiv`
-- **Security:** header `X-Resiv-Signature: t=<unix>,v1=<hex>`; `v1` is HMAC-SHA256 of `"<t>.<raw body>"` with `RESIV_WEBHOOK_SECRET`. Verified on the raw bytes, constant-time, 5 minute tolerance. Anything unsigned, wrongly signed or stale gets **400** (there is no unsigned fallback).
-- **Event handled:** `payment.success`. `payment.expired`, `payout.sent` and `payout.failed` are acknowledged and logged only.
-- **Flow:** the server answers `200` immediately, then confirms with `GET /payments/{reference}` (status must be `succeeded` and `amount_paid` must equal the kobo amount issued at checkout). The chat id and days come from our own checkout record, not the request body. Then the subscriber is credited for `SUB_DAYS` and notified in Telegram (if linked).
-- **Idempotency:** each reference credits once; retries and duplicate deliveries do nothing.
+### Xixapay Payment Webhook
+> Xixapay credentials are owned (encrypted/decrypted) by the dashboard. This backend fetches them at runtime from the dashboard's signed `/api/internal/payment-config` endpoint, caches them in memory for 60 seconds, and falls back to the `XIXAPAY_*` environment variables. See `docs/XIXAPAY_INTEGRATION.md`.
+
+Xixapay posts notifications to an external service (`https://payments-resiv.questlabs.cc/webhook/xixapay`), which **forwards the original JSON body and the original `xixapay` header unchanged** to this backend:
+
+- **URL on this backend:** `https://sportybetcodeautomation.onrender.com/webhook/xixapay`
+- **Security:** header `xixapay` = hex HMAC-SHA256 of the **raw body** with `XIXAPAY_WEBHOOK_SECRET` (falls back to `XIXAPAY_SECRET_KEY`), compared in constant time. A missing or invalid signature gets **400**. The forwarder must not re-serialise the JSON, or the signature will not match.
+- **Answer:** `200 {"status":"success"}` immediately; processing happens afterwards.
+- **Body (relevant fields):** `notification_status` (`payment_successful`), `transaction_status` (`success`), `transaction_id`, `amount_paid`, `receiver.account_number`, `sender.name`, `settlement_amount`, `settlement_fee`.
+- **Matching:** the payload carries no checkout reference, so the payment is matched by `receiver.account_number` to the one-time account created for that checkout. The owner and the expected amount come from our own checkout record, never from the payload.
+- **Credited only if** the notification is a success, the account is known, and `amount_paid` equals the amount issued. Unknown accounts and wrong amounts are logged and sent to the admin on Telegram for manual review. Nothing is credited automatically in those cases.
+- **Idempotency:** each `transaction_id` is claimed once, and each checkout credits once, so redeliveries and a second transfer to the same account never extend the subscription twice.
 
 ### Health Check & Keep-Alive
 - **URL:** `https://sportybetcodeautomation.onrender.com/ping`
@@ -1226,9 +1239,14 @@ export interface SubscriptionResponse {
 export interface CheckoutResponse {
   success: boolean;
   reference?: string;
-  checkoutUrl?: string;
+  checkoutUrl?: null; // always null: no hosted page
   amount?: number;
-  virtualAccount?: null; // always null with RESIV
+  virtualAccount?: {
+    bankName: string;
+    accountNumber: string;
+    accountName: string; // "Subwallet Telecom Limited"
+    expiresAt: string;
+  };
   expiresAt?: string;
   error?: string;
 }
@@ -1275,7 +1293,7 @@ export async function checkSubscription(telegramId: string): Promise<Subscriptio
 }
 
 /**
- * Initialize RESIV checkout for a user on the web dashboard
+ * Create a dedicated OPay account for a payment on the web dashboard
  */
 export async function initializePayment(telegramId: string, email?: string): Promise<CheckoutResponse> {
   const res = await fetch(`${API_BASE}/api/payment/initialize`, {
@@ -1289,7 +1307,7 @@ export async function initializePayment(telegramId: string, email?: string): Pro
 /**
  * Verify a payment reference after user transfers or pays
  */
-export async function verifyPayment(reference: string): Promise<{ success: boolean; status?: string; held?: boolean; message?: string }> {
+export async function verifyPayment(reference: string): Promise<{ success: boolean; status?: 'paid' | 'pending' | 'expired' | 'unknown'; alreadyCredited?: boolean; expiresAt?: string; message?: string }> {
   const res = await fetch(`${API_BASE}/api/payment/verify/${encodeURIComponent(reference)}`, { cache: 'no-store' });
   return res.json();
 }
@@ -1464,444 +1482,5 @@ If either check cannot be completed (league not covered, stats unavailable, AI u
 Because of the stats and AI checks, a football generation can take longer than before. Keep the request timeout at **180 seconds or more** and show a progress state. Handle HTTP 429 (busy) as before.
 
 ### Payment behaviour (applies to web and Telegram)
-- A user can have several open checkouts (for example one started in Telegram and one on the dashboard). **Only the first one reported as paid is credited**; the user's other open checkouts are voided and return `alreadyCredited: true`. Always show and verify the most recently created `reference`, and create a new checkout for every new payment.
-- A repeated `GET /api/payment/verify/:reference` call is safe and never extends the subscription twice.### RESIV Payment Webhook
-Configured in the RESIV dashboard under **Developers → Webhooks** (https only):
-- **URL:** `https://sportybetcodeautomation.onrender.com/webhook/resiv`
-- **Security:** header `X-Resiv-Signature: t=<unix>,v1=<hex>`; `v1` is HMAC-SHA256 of `"<t>.<raw body>"` with `RESIV_WEBHOOK_SECRET`. Verified on the raw bytes, constant-time, 5 minute tolerance. Anything unsigned, wrongly signed or stale gets **400** (there is no unsigned fallback).
-- **Event handled:** `payment.success`. `payment.expired`, `payout.sent` and `payout.failed` are acknowledged and logged only.
-- **Flow:** the server answers `200` immediately, then confirms with `GET /payments/{reference}` (status must be `succeeded` and `amount_paid` must equal the kobo amount issued at checkout). The chat id and days come from our own checkout record, not the request body. Then the subscriber is credited for `SUB_DAYS` and notified in Telegram (if linked).
-- **Idempotency:** each reference credits once; retries and duplicate deliveries do nothing.
-
-### Health Check & Keep-Alive
-- **URL:** `https://sportybetcodeautomation.onrender.com/ping`
-- **Method:** `GET`
-- **Use Case:** Ping every 5 minutes from UptimeRobot to keep the free Render service awake.
-
----
-
-## 6. Next.js / TypeScript Integration Client
-
-Your friend can copy this file into their Next.js project under `lib/sportyApi.ts`:
-
-```typescript
-// lib/sportyApi.ts
-
-const API_BASE = 'https://sportybetcodeautomation.onrender.com';
-
-export interface SportyCode {
-  code: string;
-  url: string;
-  odds: number;
-  legsCount: number;
-  sport: string;
-  tier?: FootballTier;  // football only
-  tierName?: string;    // football only, display label e.g. 'High Roller'
-  jointProb?: number;   // football only, 0-1 estimate. Do NOT show to end users.
-  highRisk?: boolean;   // football only: true for 'high_roller', 'legend', 'tycoon' and 'moonshot'
-}
-
-export type FootballTier = 'rookie' | 'hustler' | 'high_roller' | 'legend' | 'tycoon' | 'moonshot';
-
-export interface NoSafeSlipTier {
-  tier: FootballTier;
-  tierName?: string;
-  reasons: string[];
-  refreshDropped: string[];
-}
-
-export interface GenerateResponse {
-  success: boolean;
-  sport: string;
-  count: number;
-  cached?: boolean;
-  codes?: SportyCode[];
-  lines?: string[];
-  message?: string;
-  noSafeSlip?: NoSafeSlipTier[]; // football, when no tier cleared its bar
-  error?: string;                // present on 403/4xx/5xx responses
-  code?: 'subscription_required' | string; // HTTP 403: user has no active VIP subscription
-  generatedAt?: string;
-}
-
-export interface GlobalStatsResponse {
-  success: boolean;
-  data: {
-    totalSlips: number;
-    boomed: number;
-    lost: number;
-    pending: number;
-    overallBoomRate: string;
-    overallBoomRateNum: number;
-    bySport: Record<string, { total: number; boomed: number; lost: number; pending: number; boomRate: string }>;
-    questSpecial: { total: number; boomed: number; lost: number; pending: number; boomRate: string };
-    recentBoomed: Array<{ code: string; sport: string; odds: number; legs: number; settledAt: string }>;
-  };
-}
-
-export interface UserStatsResponse {
-  success: boolean;
-  data: {
-    userId: string;
-    totalSlips: number;
-    boomed: number;
-    lost: number;
-    pending: number;
-    boomRate: string;
-    boomRateNum: number;
-    bestBoom: { code: string; odds: number; sport: string; date: string } | null;
-    bySport: Record<string, { total: number; boomed: number; lost: number; pending: number; boomRate: string }>;
-    questSpecial: { total: number; boomed: number; lost: number; pending: number; boomRate: string };
-    recentSlips: Array<{
-      code: string;
-      sport: string;
-      odds: number;
-      status: 'pending' | 'boomed' | 'lost';
-      legs: number;
-      createdAt: string;
-      settledAt: string | null;
-    }>;
-  };
-}
-
-export interface QuestSpecialAnalysis {
-  category?: string;            // 'handicap' | 'nogg' | 'ou' | 'result'
-  window: string;
-  type: string;                 // ft_handicap, ht_handicap, ft_double_chance, ht_double_chance (tier 1);
-                                // ft_nogg, ht_nogg, ft_under, ht_under, results (fallbacks)
-  marketId: string;
-  specifier: string;
-  outcomeId: string;
-  description: string;
-  odds: number;
-  reasoning: string;
-  prob: number;                 // de-vigged, coherence-checked leg probability (0-1)
-  safetyScore: number;          // 0-100
-  market?: unknown;             // raw SportyBet market object (ignore in UIs)
-  outcome?: unknown;            // raw SportyBet outcome object (ignore in UIs)
-}
-
-export interface QuestSpecialLeg {
-  eventId: string;
-  home: string;
-  away: string;
-  league: string;
-  minute: number;
-  homeScore: number;
-  awayScore: number;
-  odds: number;
-  description: string;
-  reasoning: string;
-  prob: number;
-  safetyScore: number;
-  analysis: QuestSpecialAnalysis;
-}
-
-export interface QuestSpecialSingleResult extends QuestSpecialLeg {
-  isMultiLeg: false;
-  mode: string;
-  code: string | null;
-  url: string | null;
-  mintError: string | null;
-  jointProb: number;            // equals prob for a single leg
-  timestamp: number;
-}
-
-export interface QuestSpecialMultiResult {
-  isMultiLeg: true;
-  legsCount: number;
-  totalOdds: number;
-  jointProb: number;            // product of leg probabilities (>= 0.45 or no slip is produced)
-  code: string | null;
-  url: string | null;
-  mode: string;
-  legs: QuestSpecialLeg[];
-  timestamp: number;
-}
-
-export interface QuestSpecialNoSafeSlip {
-  timestamp: number;
-  reasons: string[];
-  considered: number;           // matches that produced at least one safe leg
-  inWindow: number;             // matches inside the 40:00-43:00 / 80:00-86:00 window
-  rejected: Record<string, number>; // why candidate legs were filtered out
-}
-
-export interface QuestSpecialTimedOut {
-  timedOut: true;
-  timestamp: number;
-  mode: string;
-  legs: number;
-  noSafeSlip: QuestSpecialNoSafeSlip | null;
-}
-
-export interface QuestSpecialStatusResponse {
-  success: boolean;
-  userId: string;
-  active: boolean;
-  mode: string;
-  legs: number;
-  scans: number;
-  runningFor: number;
-  dailyUsed: number;
-  maxDaily: number | 'Unlimited';
-  isUnlimited: boolean;
-  lastResult: QuestSpecialSingleResult | QuestSpecialMultiResult | QuestSpecialTimedOut | null;
-  error?: string;
-}
-
-export interface SubscriptionResponse {
-  success: boolean;
-  userId: string;
-  subscription: {
-    active: boolean;
-    isAdmin: boolean;
-    daysLeft: number | string;
-    expiresAt: number | null;
-    expDate: string | null;
-  };
-}
-
-export interface CheckoutResponse {
-  success: boolean;
-  reference?: string;
-  checkoutUrl?: string;
-  amount?: number;
-  virtualAccount?: null; // always null with RESIV
-  expiresAt?: string;
-  error?: string;
-}
-
-export interface TelegramAuthResponse {
-  success: boolean;
-  error?: string;
-  user?: {
-    id: string;
-    firstName: string;
-    lastName: string;
-    username: string;
-    photoUrl: string;
-    phoneNumber?: string;
-    authDate: number;
-  };
-  subscription?: {
-    active: boolean;
-    isAdmin: boolean;
-    daysLeft: number | string;
-    expiresAt: number | null;
-    expDate: string | null;
-  };
-}
-
-/**
- * Verify Telegram login data and fetch user profile + VIP subscription
- */
-export async function authenticateTelegramUser(authData: Record<string, any>): Promise<TelegramAuthResponse> {
-  const res = await fetch(`${API_BASE}/api/auth/telegram`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(authData)
-  });
-  return res.json();
-}
-
-/**
- * Check a user's subscription status anytime using their Telegram ID
- */
-export async function checkSubscription(telegramId: string): Promise<SubscriptionResponse> {
-  const res = await fetch(`${API_BASE}/api/subscription/${encodeURIComponent(telegramId)}`, { cache: 'no-store' });
-  return res.json();
-}
-
-/**
- * Initialize RESIV checkout for a user on the web dashboard
- */
-export async function initializePayment(telegramId: string, email?: string): Promise<CheckoutResponse> {
-  const res = await fetch(`${API_BASE}/api/payment/initialize`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ telegramId, email })
-  });
-  return res.json();
-}
-
-/**
- * Verify a payment reference after user transfers or pays
- */
-export async function verifyPayment(reference: string): Promise<{ success: boolean; status?: string; held?: boolean; message?: string }> {
-  const res = await fetch(`${API_BASE}/api/payment/verify/${encodeURIComponent(reference)}`, { cache: 'no-store' });
-  return res.json();
-}
-
-/**
- * Generate fresh booking codes for a sport
- */
-export async function generateCode(
-  sport: 'football' | 'efootball' | 'vfootball',
-  userId?: string,
-  fresh = false
-): Promise<GenerateResponse> {
-  const res = await fetch(`${API_BASE}/api/generate`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sport, userId, fresh })
-  });
-  return res.json();
-}
-
-/**
- * Fetch global proof analytics for the landing page
- */
-export async function getGlobalStats(): Promise<GlobalStatsResponse> {
-  const res = await fetch(`${API_BASE}/api/analytics/global`, { next: { revalidate: 60 } });
-  return res.json();
-}
-
-/**
- * Fetch personal stats for a logged in user
- */
-export async function getUserStats(userId: string): Promise<UserStatsResponse> {
-  const res = await fetch(`${API_BASE}/api/analytics/user/${encodeURIComponent(userId)}`, { cache: 'no-store' });
-  return res.json();
-}
-
-/**
- * Start a Quest Special background scanning session
- */
-export async function startQuestSpecial(
-  userId: string,
-  mode: 'handicap' | 'ou' | 'any' = 'any',
-  legs = 1
-): Promise<{ success: boolean; message?: string; error?: string }> {
-  const res = await fetch(`${API_BASE}/api/quest-special/start`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ userId, mode, legs })
-  });
-  return res.json();
-}
-
-/**
- * Poll Quest Special status and get live signal results
- */
-export async function getQuestSpecialStatus(userId: string): Promise<QuestSpecialStatusResponse> {
-  const res = await fetch(`${API_BASE}/api/quest-special/status/${encodeURIComponent(userId)}`, { cache: 'no-store' });
-  return res.json();
-}
-
-/**
- * Stop active Quest Special session
- */
-export async function stopQuestSpecial(userId: string): Promise<{ success: boolean; stopped: boolean; message: string }> {
-  const res = await fetch(`${API_BASE}/api/quest-special/stop`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ userId })
-  });
-  return res.json();
-}
-
-/**
- * Direct instant probe of live vFootball games (one-off scan)
- */
-export async function scanQuestSpecialLive(
-  mode: 'handicap' | 'ou' | 'any' = 'any',
-  legs = 1
-): Promise<{
-  success: boolean;
-  found: boolean;
-  signal?: QuestSpecialSingleResult | QuestSpecialMultiResult;
-  message?: string;
-  noSafeSlip?: QuestSpecialNoSafeSlip | null;
-}> {
-  // NOTE: when a safe slip is found this mints a real booking code.
-  const res = await fetch(`${API_BASE}/api/quest-special/scan?mode=${mode}&legs=${legs}`, { cache: 'no-store' });
-  return res.json();
-}
-```
-
-### React / Next.js Telegram Login Button Component Example
-
-```tsx
-'use client';
-import { useEffect, useRef } from 'react';
-import { authenticateTelegramUser, TelegramAuthResponse } from '@/lib/sportyApi';
-
-interface TelegramLoginProps {
-  botUsername?: string;
-  onAuth: (res: TelegramAuthResponse) => void;
-}
-
-export function TelegramLoginButton({
-  botUsername = 'my_sporty_daily_bot',
-  onAuth
-}: TelegramLoginProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    // Expose callback on global window object for the Telegram widget
-    (window as any).onTelegramAuth = async (user: any) => {
-      try {
-        const result = await authenticateTelegramUser(user);
-        onAuth(result);
-      } catch (err) {
-        console.error('Failed to verify Telegram auth:', err);
-      }
-    };
-
-    if (containerRef.current) {
-      containerRef.current.innerHTML = '';
-      const script = document.createElement('script');
-      script.src = 'https://telegram.org/js/telegram-widget.js?22';
-      script.setAttribute('data-telegram-login', botUsername);
-      script.setAttribute('data-size', 'large');
-      script.setAttribute('data-radius', '8');
-      script.setAttribute('data-request-access', 'write');
-      script.setAttribute('data-userpic', 'true');
-      script.setAttribute('data-onauth', 'onTelegramAuth(user)');
-      script.async = true;
-      containerRef.current.appendChild(script);
-    }
-  }, [botUsername, onAuth]);
-
-  return <div ref={containerRef} className="my-4 flex justify-center" />;
-}
-```
-
-
----
-
-## Football: stats-verified leagues and Over legs
-
-**No route, method, request or response shape changed.** This section only adds information the dashboard can display.
-
-### Where matches come from, and which leagues are stats-verified
-The football generator scans **every upcoming SportyBet football match** in the next ~18 hours (friendlies, youth, reserve, women's, virtual and e-football competitions are excluded). Each match is priced from the bookmaker odds.
-
-A subset of matches is additionally audited against live team statistics (league table, points per game, last 5 results) from the 5DollarFootballAPI. These are the **stats-verified leagues**:
-
-| Display name | Country |
-|---|---|
-| Premier League | England |
-| La Liga | Spain |
-| Serie A | Italy |
-| Bundesliga | Germany |
-| Ligue 1 | France |
-
-A generated code has `"statsVerified": true` when at least one of its legs is in one of these leagues and was audited. Matches from other leagues are still used; they are simply not stats-audited.
-
-Display guidance: show these five leagues as "Stats-verified leagues" (for example a small badge row near the Football generator) and show a "Stats verified" badge on a code card when `statsVerified` is `true`. Do not imply that other leagues are excluded or that the five leagues are the only source of matches.
-
-### Over legs (High Roller and Legend only)
-High Roller and Legend may include **Over 0.5** or **Over 1.5** legs. An Over is only included when:
-1. the stats audit shows strong scoring form for both teams (so Overs can only come from the five stats-verified leagues), and
-2. the AI risk audit explicitly confirms it.
-
-If either check cannot be completed (league not covered, stats unavailable, AI unavailable), the Over is left out and the slip is built from other legs. Rookie and Hustler never contain Overs. Codes do not list their legs in `/api/generate`; the "Over" wording only matters for descriptive UI copy.
-
-### Longer generation time
-Because of the stats and AI checks, a football generation can take longer than before. Keep the request timeout at **180 seconds or more** and show a progress state. Handle HTTP 429 (busy) as before.
-
-### Payment behaviour (applies to web and Telegram)
-- A user can have several open checkouts (for example one started in Telegram and one on the dashboard). **Only the first one reported as paid is credited**; the user's other open checkouts are voided and return `alreadyCredited: true`. Always show and verify the most recently created `reference`, and create a new checkout for every new payment.
-- A repeated `GET /api/payment/verify/:reference` call is safe and never extends the subscription twice.
+- A user can have several open checkouts (for example one started in Telegram and one on the dashboard). Only the checkout whose one-time account actually received the transfer is credited; the user's other open checkouts are voided. Always show the most recently created `reference`, and create a new payment for every new purchase.
+- `GET /api/payment/verify/:reference` only reports the webhook's recorded result (`pending`, `paid`, `expired`, `unknown`), is safe to poll, and never credits or extends the subscription.

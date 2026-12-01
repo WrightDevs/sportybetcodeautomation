@@ -613,11 +613,44 @@ async function registerCheckout(reference, chatId, extra = {}) {
   const userKey = await userKeyOf(chatId);
   const expectedKobo = Number.isInteger(extra.expectedKobo) ? extra.expectedKobo : null;
   const days = Number(extra.days) || null;
-  checkouts.set(ref, { userKey, chatId: String(chatId || ''), expectedKobo, days, at: Date.now(), voided: false });
+  const expectedAmount = Number.isFinite(extra.expectedAmount) ? extra.expectedAmount : null; // naira (Xixapay)
+  const accountNumber = extra.accountNumber ? String(extra.accountNumber) : null;
+  const expiresAt = Number(extra.expiresAt) || null;
+  const rec = { userKey, chatId: String(chatId || ''), expectedKobo, expectedAmount, accountNumber, expiresAt, days, at: Date.now(), voided: false };
+  checkouts.set(ref, rec);
   saveCheckouts();
   if (isMongoReady && checkoutsCol) {
-    try { await checkoutsCol.insertOne({ ref, userKey, chatId: String(chatId || ''), expectedKobo, days, voided: false, createdAt: new Date() }); } catch (_) {}
+    try { await checkoutsCol.insertOne({ ref, ...rec, createdAt: new Date() }); } catch (_) {}
   }
+}
+
+/** Find the checkout that owns a dedicated (dynamic) virtual account number. Returns { ref, chatId, expectedAmount, days, expiresAt, ... } or null. */
+async function getCheckoutByAccount(accountNumber) {
+  const acc = String(accountNumber || '').trim();
+  if (!acc) return null;
+  let found = null;
+  for (const [ref, c] of checkouts) {
+    if (c.accountNumber === acc && (!found || (c.at || 0) > (found.at || 0))) found = { ref, ...c };
+  }
+  if (found) return found;
+  if (isMongoReady && checkoutsCol) {
+    try {
+      const d = await checkoutsCol.find({ accountNumber: acc }).sort({ createdAt: -1 }).limit(1).next();
+      if (d) { checkouts.set(d.ref, { ...d }); return d; }
+    } catch (_) {}
+  }
+  return null;
+}
+
+/** True when a payment reference has already been credited (read-only; does not claim). */
+async function isPaymentRefClaimed(reference) {
+  const ref = String(reference || '').trim();
+  if (!ref) return false;
+  if (paidRefs.has(ref)) return true;
+  if (isMongoReady && paidRefsCol) {
+    try { return !!(await paidRefsCol.findOne({ ref })); } catch (_) {}
+  }
+  return false;
 }
 
 /** Look up what was issued for a checkout reference ({ chatId, expectedKobo, days }), or null if unknown. */
@@ -625,7 +658,7 @@ async function getCheckout(reference) {
   const ref = String(reference || '').trim();
   if (!ref) return null;
   const c = checkouts.get(ref);
-  if (c && c.expectedKobo != null) return c;
+  if (c && (c.expectedKobo != null || c.expectedAmount != null)) return c;
   if (isMongoReady && checkoutsCol) {
     try {
       const d = await checkoutsCol.findOne({ ref });
@@ -668,6 +701,8 @@ async function voidOtherCheckouts(chatId, exceptRef) {
 module.exports = {
   registerCheckout,
   getCheckout,
+  getCheckoutByAccount,
+  isPaymentRefClaimed,
   isRefVoided,
   voidOtherCheckouts,
   claimPaymentRef,

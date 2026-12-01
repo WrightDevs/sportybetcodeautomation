@@ -2,9 +2,9 @@
 const http = require('http');
 const crypto = require('crypto');
 const { CFG } = require('./config');
-const { createResivPayment, verifyResivPayment, verifyResivWebhook, verifyResivReturnSig } = require('./resiv');
+const { createXixapayAccount, verifyXixapayWebhook, parseXixapayNotification, webhookSecret, getXixapayConfig } = require('./xixapay');
 const { addSubscription, creditPaymentOnce, getSubscription, isSubscribed } = require('./subs');
-const { getSubscriber, findUser } = require('./db');
+const { getSubscriber, findUser, getCheckout, getCheckoutByAccount, isPaymentRefClaimed, claimPaymentRef, releasePaymentRef } = require('./db');
 const { getGlobalStats, getUserStats, loadSlips } = require('./tracker');
 const { generate } = require('./run');
 const { resolveTiers } = require('./selection/football');
@@ -184,7 +184,7 @@ async function exchangeTelegramCode(code, redirectUri, clientId, clientSecret) {
   }
 }
 
-function startWebhookServer(onPaymentActivated) {
+function startWebhookServer(onPaymentActivated, onPaymentHeld) {
   const port = CFG.WEBHOOK_PORT || 3000;
 
   const server = http.createServer((req, res) => {
@@ -201,7 +201,7 @@ function startWebhookServer(onPaymentActivated) {
     // Health check
     if (req.method === 'GET' && (req.url === '/' || req.url === '/ping' || req.url === '/health')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ status: 'ok', service: 'resiv-webhook-v1', port }));
+      return res.end(JSON.stringify({ status: 'ok', service: 'xixapay-webhook-v1', port }));
     }
 
     // Analytics API for Next.js Landing Page: GET /api/analytics/global
@@ -365,7 +365,7 @@ function startWebhookServer(onPaymentActivated) {
         const userDoc = await findUser(rawId);
         const effectiveChatId = userDoc?.telegramId || payload.telegramId || payload.chatId || payload.userId || rawId;
         const email = payload.email || userDoc?.email || `user_${effectiveChatId}@gmail.com`;
-        const checkout = await createResivPayment(effectiveChatId, email);
+        const checkout = await createXixapayAccount(effectiveChatId, email);
 
         if (!checkout.ok) {
           res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -379,10 +379,10 @@ function startWebhookServer(onPaymentActivated) {
         return res.end(JSON.stringify({
           success: true,
           reference: checkout.reference,
-          checkoutUrl: checkout.checkout_url,
+          checkoutUrl: null, // no hosted page: show virtualAccount to the user
           amount: checkout.amount,
-          virtualAccount: null, // RESIV exposes only a hosted checkout_url
-          expiresAt: checkout.expiresAt
+          virtualAccount: checkout.virtualAccount,
+          expiresAt: checkout.virtualAccount.expiresAt
         }));
       });
       return;
@@ -391,45 +391,30 @@ function startWebhookServer(onPaymentActivated) {
     // Web Payment Verification: GET /api/payment/verify/:reference
     if (req.method === 'GET' && req.url.startsWith('/api/payment/verify/')) {
       const ref = decodeURIComponent(req.url.slice('/api/payment/verify/'.length).split('?')[0]);
-      const q = new URLSearchParams(req.url.split('?')[1] || '');
       (async () => {
-        const result = await verifyResivPayment(ref);
-        if (!result.ok) {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
+        // Xixapay has no query API: the signed webhook is the only proof of payment, and it credits.
+        // This endpoint just reports what that webhook has recorded.
+        const checkout = await getCheckout(ref);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (!checkout) {
+          return res.end(JSON.stringify({ success: false, status: 'unknown', message: 'Unknown payment reference' }));
+        }
+        if (await isPaymentRefClaimed(ref)) {
           return res.end(JSON.stringify({
-            success: false,
-            status: result.status,
-            held: !!result.held,
-            message: result.err || 'Payment not yet confirmed'
+            success: true,
+            status: 'paid',
+            chatId: checkout.chatId || null,
+            reference: ref,
+            amount: checkout.expectedAmount != null ? checkout.expectedAmount : CFG.SUB_PRICE,
+            alreadyCredited: true
           }));
         }
-
-        const chatId = result.chatId;
-        let alreadyCredited = false;
-        if (chatId) {
-          const credit = await creditPaymentOnce(chatId, ref, result.days || CFG.SUB_DAYS, {
-            method: 'resiv_web_verify',
-            amount: result.amount,
-            paidAt: result.paidAt || Date.now()
-          });
-          alreadyCredited = credit.duplicate;
-
-          // Notify only when this call actually credited the payment (not on repeats)
-          if (credit.credited && typeof onPaymentActivated === 'function') {
-            try { await onPaymentActivated(chatId, ref, result.amount); } catch (_) {}
-          }
-        }
-
-        res.writeHead(200, { 'Content-Type': 'application/json' });
+        const expired = checkout.expiresAt && Date.now() > Number(checkout.expiresAt);
         return res.end(JSON.stringify({
-          success: true,
-          status: 'paid',
-          chatId,
-          reference: ref,
-          amount: result.amount,
-          alreadyCredited,
-          // Informational only: payment was confirmed server-side with RESIV, not from the redirect
-          returnSigValid: q.get('sig') ? verifyResivReturnSig(ref, q.get('status') || '', q.get('sig'), CFG.RESIV_RETURN_SECRET) : null
+          success: false,
+          status: expired ? 'expired' : 'pending',
+          expiresAt: checkout.expiresAt ? new Date(Number(checkout.expiresAt)).toISOString() : null,
+          message: expired ? 'This account has expired. Start a new payment.' : 'Waiting for your transfer'
         }));
       })();
       return;
@@ -689,7 +674,7 @@ function startWebhookServer(onPaymentActivated) {
       return;
     }
 
-    // RESIV webhook: POST /webhook/resiv (also /webhook and /api/webhook)
+    // Xixapay webhook: POST /webhook/xixapay (also /webhook and /api/webhook). Forwarded with the original body + xixapay header.
     if (req.method === 'POST' && (req.url.startsWith('/webhook') || req.url.startsWith('/api/webhook'))) {
       const chunks = [];
       let size = 0;
@@ -699,49 +684,67 @@ function startWebhookServer(onPaymentActivated) {
         chunks.push(chunk);
       });
 
-      req.on('end', () => {
+      req.on('end', async () => {
         const raw = Buffer.concat(chunks); // RAW bytes: the signature is computed over exactly these
-        const sig = req.headers['x-resiv-signature'];
-        if (!CFG.RESIV_WEBHOOK_SECRET || !verifyResivWebhook(raw, sig, CFG.RESIV_WEBHOOK_SECRET)) {
-          console.warn('resiv webhook rejected: missing or invalid signature');
+        const secret = await webhookSecret();
+        if (!secret && (await getXixapayConfig()).unavailable) {
+          // Credentials cannot be loaded right now (dashboard down, nothing cached): ask the sender to retry.
+          console.warn('xixapay webhook: payment settings unavailable (503, sender should retry)');
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'Temporarily unavailable' }));
+        }
+        if (!verifyXixapayWebhook(raw, req.headers['xixapay'], secret)) {
+          console.warn('xixapay webhook rejected: missing or invalid signature');
           res.writeHead(400, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({ error: 'Invalid signature' }));
         }
 
-        let evt = {};
-        try { evt = JSON.parse(raw.toString('utf8')); } catch (_) {
+        let body = {};
+        try { body = JSON.parse(raw.toString('utf8')); } catch (_) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({ error: 'Invalid JSON' }));
         }
 
-        // Answer fast; do the slow work afterwards.
+        // Answer fast; do the work afterwards.
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ received: true }));
+        res.end(JSON.stringify({ status: 'success' }));
 
-        if (evt.type !== 'payment.success') {
-          console.log(`resiv webhook: ${evt.type || 'unknown'} event ${evt.id || ''} (no action)`);
-          return;
-        }
-        const reference = evt.data && evt.data.object && evt.data.object.reference;
+        const note = parseXixapayNotification(body);
         (async () => {
-          try {
-            // Never trust the body: confirm status and amount_paid with RESIV before crediting.
-            const result = await verifyResivPayment(reference);
-            if (!result.ok || !result.chatId) {
-              console.warn(`resiv webhook: ref=${reference} not credited (${result.status || 'no-chat'}: ${result.err || 'no chatId'})`);
-              return;
+          const hold = async (why) => {
+            console.warn('xixapay webhook: NOT credited (' + why + ') tx=' + note.transactionId + ' acct=' + note.accountNumber + ' amount=' + note.amount);
+            if (typeof onPaymentHeld === 'function') {
+              try { await onPaymentHeld({ why, transactionId: note.transactionId, accountNumber: note.accountNumber, amount: note.amount, senderName: note.senderName }); } catch (_) {}
             }
-            const credit = await creditPaymentOnce(result.chatId, reference, result.days || CFG.SUB_DAYS, {
-              method: 'resiv_webhook',
-              amount: result.amount,
-              paidAt: result.paidAt
-            });
-            console.log(`resiv webhook: ref=${reference} credited=${credit.credited} duplicate=${credit.duplicate}`);
+          };
+          if (!note.ok) { console.log('xixapay webhook: ' + note.status + ' (no action)'); return; }
+          if (!note.transactionId || !note.accountNumber) return hold('missing transaction id or receiver account');
+          try {
+            const checkout = await getCheckoutByAccount(note.accountNumber);
+            if (!checkout) return hold('unknown receiving account');
+            const expected = Number(checkout.expectedAmount);
+            // Exact amount only: anything else is held for manual review, never auto-credited.
+            if (!Number.isFinite(expected) || note.amount !== expected) return hold('amount ' + note.amount + ' does not match expected ' + expected);
+            if (!checkout.chatId) return hold('checkout has no owner');
+
+            // Replay / duplicate delivery of the same transaction
+            const fresh = await claimPaymentRef('xixapay:' + note.transactionId, { chatId: String(checkout.chatId) });
+            if (!fresh) { console.log('xixapay webhook: duplicate tx=' + note.transactionId + ' ignored'); return; }
+
+            let credit;
+            try {
+              credit = await creditPaymentOnce(checkout.chatId, checkout.ref, checkout.days || CFG.SUB_DAYS, {
+                method: 'xixapay_webhook',
+                amount: expected,
+                paidAt: Date.now()
+              });
+            } catch (e) { await releasePaymentRef('xixapay:' + note.transactionId); throw e; }
+            console.log('xixapay webhook: ref=' + checkout.ref + ' credited=' + credit.credited + ' duplicate=' + credit.duplicate);
             if (credit.credited && typeof onPaymentActivated === 'function') {
-              try { await onPaymentActivated(result.chatId, reference, result.amount); } catch (e) { console.warn('  payment notification failed:', e.message); }
+              try { await onPaymentActivated(checkout.chatId, checkout.ref, expected); } catch (e) { console.warn('  payment notification failed:', e.message); }
             }
           } catch (e) {
-            console.error('resiv webhook processing error:', e.message);
+            console.error('xixapay webhook processing error:', e.message);
           }
         })();
       });
@@ -753,7 +756,7 @@ function startWebhookServer(onPaymentActivated) {
   });
 
   server.listen(port, () => {
-    console.log(`webhook server listening on port ${port} (/webhook/resiv)`);
+    console.log(`webhook server listening on port ${port} (/webhook/xixapay)`);
   });
 
   return server;
