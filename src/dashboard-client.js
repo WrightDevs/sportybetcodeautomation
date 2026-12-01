@@ -13,6 +13,30 @@ function signServiceRequest(secret, method, pathname, t = Math.floor(Date.now() 
   return `t=${t},v1=${v1}`;
 }
 
+/** Body-bound variant for POSTs: v1 = HMAC-SHA256(secret, "<t>.<METHOD>.<path>.<sha256hex(rawBody)>"). */
+function signServiceBody(secret, method, pathname, rawBody, t = Math.floor(Date.now() / 1000)) {
+  const h = crypto.createHash('sha256').update(rawBody || '').digest('hex');
+  const v1 = crypto.createHmac('sha256', secret).update(`${t}.${String(method).toUpperCase()}.${pathname}.${h}`).digest('hex');
+  return `t=${t},v1=${v1}`;
+}
+
+/** Verify a body-bound signature header (5-minute window, constant-time compare). Never throws. */
+function verifyServiceBody(secret, header, method, pathname, rawBody, nowMs = Date.now()) {
+  try {
+    if (!secret || typeof header !== 'string') return false;
+    const parts = {};
+    for (const p of header.split(',')) {
+      const i = p.indexOf('=');
+      if (i > 0) parts[p.slice(0, i).trim()] = p.slice(i + 1).trim();
+    }
+    const t = Number(parts.t);
+    if (!Number.isInteger(t) || Math.abs(nowMs / 1000 - t) > 300) return false;
+    const expected = signServiceBody(secret, method, pathname, rawBody, t).split('v1=')[1];
+    const given = parts.v1 || '';
+    return expected.length === given.length && crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(given));
+  } catch (_) { return false; }
+}
+
 /** The dashboard base URL must be https (http is allowed for localhost only). Returns '' when unusable. */
 function dashboardBase() {
   const raw = String(CFG.DASHBOARD_API_URL || '').trim().replace(/\/+$/, '');
@@ -58,4 +82,4 @@ async function fetchDashboardXixapayConfig(timeoutMs = 5000) {
   return res;
 }
 
-module.exports = { CONFIG_PATH, signServiceRequest, fetchDashboardXixapayConfig, isEnabled, dashboardBase };
+module.exports = { CONFIG_PATH, signServiceRequest, signServiceBody, verifyServiceBody, fetchDashboardXixapayConfig, isEnabled, dashboardBase };

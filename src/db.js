@@ -698,7 +698,59 @@ async function voidOtherCheckouts(chatId, exceptRef) {
   return n;
 }
 
+// ----------------------------------------------------
+// Admin grants (bonus VIP days): idempotency store + audit log. Never touches payments/revenue.
+// ----------------------------------------------------
+const grants = new Map(); // idempotencyKey -> record (fallback when MongoDB is unavailable)
+let grantsCol = null;
+async function grantsCollection() {
+  await ensureMongo();
+  if (!isMongoReady || !mongoDb) return null;
+  if (!grantsCol) {
+    grantsCol = mongoDb.collection('admin_grants');
+    await grantsCol.createIndex({ idempotencyKey: 1 }, { unique: true }).catch(() => {});
+  }
+  return grantsCol;
+}
+
+/** Insert a pending grant. Returns { claimed:true } or { claimed:false, existing } when the key was used before. */
+async function claimGrant(rec) {
+  const key = String(rec.idempotencyKey);
+  if (grants.has(key)) return { claimed: false, existing: grants.get(key) };
+  grants.set(key, { ...rec, status: 'pending' }); // synchronous claim: concurrent callers in this process lose
+  const col = await grantsCollection();
+  if (col) {
+    try {
+      await col.insertOne({ ...rec, status: 'pending', createdAt: new Date() });
+    } catch (e) {
+      if (e && e.code === 11000) {
+        const existing = await col.findOne({ idempotencyKey: key });
+        grants.set(key, existing);
+        return { claimed: false, existing };
+      }
+      grants.delete(key);
+      throw e;
+    }
+  }
+  return { claimed: true };
+}
+async function completeGrant(key) {
+  const k = String(key);
+  const g = grants.get(k); if (g) g.status = 'applied';
+  const col = await grantsCollection();
+  if (col) await col.updateOne({ idempotencyKey: k }, { $set: { status: 'applied', appliedAt: new Date() } }).catch(() => {});
+}
+async function releaseGrant(key) {
+  const k = String(key);
+  grants.delete(k);
+  const col = await grantsCollection();
+  if (col) await col.deleteOne({ idempotencyKey: k, status: 'pending' }).catch(() => {});
+}
+
 module.exports = {
+  claimGrant,
+  completeGrant,
+  releaseGrant,
   registerCheckout,
   getCheckout,
   getCheckoutByAccount,

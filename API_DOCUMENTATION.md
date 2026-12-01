@@ -1047,6 +1047,27 @@ Xixapay posts notifications to an external service (`https://payments-resiv.ques
 - **Credited only if** the notification is a success, the account is known, and `amount_paid` equals the amount issued. Unknown accounts and wrong amounts are logged and sent to the admin on Telegram for manual review. Nothing is credited automatically in those cases.
 - **Idempotency:** each `transaction_id` is claimed once, and each checkout credits once, so redeliveries and a second transfer to the same account never extend the subscription twice.
 
+### Admin: Grant Bonus VIP Days (server-to-server)
+
+`POST /api/admin/subscription/grant` extends a user's real subscription. It is for the dashboard's server only (never call it from a browser; it sends no CORS headers). It creates no payment record and counts as no revenue.
+
+**Signature** (header `x-service-signature: t=<unix seconds>,v1=<hex>`):
+`v1 = HMAC-SHA256(SERVICE_SHARED_SECRET, "<t>.POST./api/admin/subscription/grant.<sha256 hex of the RAW body>")`. Sign the exact JSON string you send. Timestamps older or newer than 5 minutes are rejected.
+
+```ts
+import crypto from 'node:crypto';
+const body = JSON.stringify({ userId, telegramId, days: 7, reason, grantedBy: adminEmail, idempotencyKey: crypto.randomUUID() });
+const t = Math.floor(Date.now() / 1000);
+const hash = crypto.createHash('sha256').update(body).digest('hex');
+const v1 = crypto.createHmac('sha256', process.env.SERVICE_SHARED_SECRET!).update(`${t}.POST./api/admin/subscription/grant.${hash}`).digest('hex');
+await fetch(BACKEND + '/api/admin/subscription/grant', { method: 'POST', headers: { 'content-type': 'application/json', 'x-service-signature': `t=${t},v1=${v1}` }, body });
+```
+
+Body: `userId` (Mongo _id), optional `telegramId`, `days` (integer 1-365), optional `reason` (<=200 chars), `grantedBy`, `idempotencyKey` (UUID). Reuse the same key when retrying: days are added once and the repeat returns `alreadyApplied: true`.
+
+Response: `{ "success": true, "alreadyApplied": false, "daysAdded": 7, "subscription": { "active", "isAdmin", "daysLeft", "expiresAt", "expDate" } }`. New expiry = max(now, current expiry) + days. A linked Telegram user gets a bot message.
+Errors: 400 invalid body, 401 bad/missing/stale signature, 429 rate limited (30/min per IP), 503 `SERVICE_SHARED_SECRET` missing or shorter than 32 characters, 500 generic. Each grant is logged in the `admin_grants` collection (audit + idempotency).
+
 ### Health Check & Keep-Alive
 - **URL:** `https://sportybetcodeautomation.onrender.com/ping`
 - **Method:** `GET`

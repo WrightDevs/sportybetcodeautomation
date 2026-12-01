@@ -4,6 +4,8 @@ const crypto = require('crypto');
 const { CFG } = require('./config');
 const { createXixapayAccount, verifyXixapayWebhook, parseXixapayNotification, webhookSecret, getXixapayConfig } = require('./xixapay');
 const { addSubscription, creditPaymentOnce, getSubscription, isSubscribed } = require('./subs');
+const { verifyServiceBody } = require('./dashboard-client');
+const { grantDays, subscriptionView } = require('./grants');
 const { getSubscriber, findUser, getCheckout, getCheckoutByAccount, isPaymentRefClaimed, claimPaymentRef, releasePaymentRef } = require('./db');
 const { getGlobalStats, getUserStats, loadSlips } = require('./tracker');
 const { generate } = require('./run');
@@ -184,10 +186,64 @@ async function exchangeTelegramCode(code, redirectUri, clientId, clientSecret) {
   }
 }
 
-function startWebhookServer(onPaymentActivated, onPaymentHeld) {
+const GRANT_PATH = '/api/admin/subscription/grant';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const grantHits = new Map(); // ip -> request timestamps (30 per minute)
+function grantRateLimited(ip) {
+  const now = Date.now();
+  const arr = (grantHits.get(ip) || []).filter((x) => now - x < 60000);
+  arr.push(now);
+  grantHits.set(ip, arr);
+  if (grantHits.size > 5000) for (const [k, v] of grantHits) if (!v.some((x) => now - x < 60000)) grantHits.delete(k);
+  return arr.length > 30;
+}
+
+function validateGrant(b) {
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return 'Invalid body';
+  if (typeof b.userId !== 'string' || !b.userId.trim() || b.userId.length > 128) return 'userId is required';
+  if (b.telegramId != null && b.telegramId !== '' && !/^\d{1,20}$/.test(String(b.telegramId))) return 'telegramId must be numeric';
+  if (typeof b.days !== 'number' || !Number.isInteger(b.days) || b.days < 1 || b.days > 365) return 'days must be an integer from 1 to 365';
+  if (b.reason != null && (typeof b.reason !== 'string' || b.reason.length > 200)) return 'reason must be a string of at most 200 characters';
+  if (typeof b.grantedBy !== 'string' || !b.grantedBy.trim() || b.grantedBy.length > 200) return 'grantedBy is required';
+  if (typeof b.idempotencyKey !== 'string' || !UUID_RE.test(b.idempotencyKey)) return 'idempotencyKey must be a UUID';
+  return null;
+}
+
+// Server-to-server only: no CORS headers are ever set on this route.
+function handleAdminGrant(req, res, onGrant) {
+  const send = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+  const secret = String(CFG.SERVICE_SHARED_SECRET || '');
+  if (secret.length < 32) return send(503, { success: false, error: 'Not available' });
+  const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || 'unknown';
+  if (grantRateLimited(ip)) return send(429, { success: false, error: 'Too many requests' });
+
+  const chunks = [];
+  let size = 0;
+  let tooBig = false;
+  req.on('data', (c) => { size += c.length; if (size > 10240) { tooBig = true; } else chunks.push(c); });
+  req.on('end', async () => {
+    if (tooBig) return send(400, { success: false, error: 'Body too large' });
+    const raw = Buffer.concat(chunks);
+    if (!verifyServiceBody(secret, req.headers['x-service-signature'], 'POST', GRANT_PATH, raw)) return send(401, { success: false });
+    let body;
+    try { body = JSON.parse(raw.toString('utf8')); } catch (_) { return send(400, { success: false, error: 'Invalid JSON' }); }
+    const bad = validateGrant(body);
+    if (bad) return send(400, { success: false, error: bad });
+    const out = await grantDays(body, { notify: onGrant });
+    send(out.status, out.body);
+  });
+  req.on('error', () => {});
+}
+
+function startWebhookServer(onPaymentActivated, onPaymentHeld, onGrant) {
   const port = CFG.WEBHOOK_PORT || 3000;
 
   const server = http.createServer((req, res) => {
+    if (String(req.url).split('?')[0] === GRANT_PATH) {
+      if (req.method !== 'POST') { res.writeHead(404, { 'Content-Type': 'application/json' }); return res.end('{"error":"Not found"}'); }
+      return handleAdminGrant(req, res, onGrant);
+    }
+
     // CORS headers for web client (e.g. Next.js on Vercel)
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -319,25 +375,9 @@ function startWebhookServer(onPaymentActivated, onPaymentHeld) {
     if (req.method === 'GET' && req.url.startsWith('/api/subscription/')) {
       const userId = decodeURIComponent(req.url.slice('/api/subscription/'.length).split('?')[0]);
       (async () => {
-        let sub = getSubscription(userId);
-        if (!sub || !sub.active) {
-          const deep = await getSubscriber(userId);
-          if (deep && Number(deep.expiresAt) > Date.now()) {
-            sub = getSubscription(userId);
-          }
-        }
+        const subscription = await subscriptionView(userId);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({
-          success: true,
-          userId,
-          subscription: {
-            active: !!sub.active,
-            isAdmin: !!sub.isAdmin,
-            daysLeft: sub.daysLeft || 0,
-            expiresAt: sub.expiresAt || null,
-            expDate: sub.expDate || null
-          }
-        }));
+        return res.end(JSON.stringify({ success: true, userId, subscription }));
       })();
       return;
     }

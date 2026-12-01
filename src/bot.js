@@ -535,6 +535,9 @@ async function poll() {
         + `• <b>Amount:</b> ₦${Number.isFinite(held.amount) ? held.amount.toLocaleString() : '?'}\n`
         + `• <b>Sender:</b> ${held.senderName || '-'}`);
     }
+  }, async (g) => {
+    // Admin granted bonus VIP days from the dashboard
+    await send(g.chatId, `🎁 You've been given ${g.days} extra VIP day${g.days === 1 ? '' : 's'}. VIP is active until <b>${g.expDate}</b>.`);
   });
 
   // Background Settlement Worker: checks match scores periodically & sends Boom alerts
